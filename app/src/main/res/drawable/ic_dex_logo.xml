@@ -1,0 +1,20 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <!-- DEX Cargo orange geometric hexagon / cargo container & arrow logo -->
+    <path
+        android:fillColor="#FF9800"
+        android:pathData="M24,4 L42,14.5 L42,33.5 L24,44 L6,33.5 L6,14.5 Z" />
+    <path
+        android:fillColor="#071522"
+        android:pathData="M24,7.5 L39,16.2 L39,31.8 L24,40.5 L9,31.8 L9,16.2 Z" />
+    <!-- Dynamic cargo speed arrows inside -->
+    <path
+        android:fillColor="#FF9800"
+        android:pathData="M16,18 L26,24 L16,30 L20,24 Z" />
+    <path
+        android:fillColor="#1565C0"
+        android:pathData="M24,18 L34,24 L24,30 L28,24 Z" />
+</vector>

@@ -1,0 +1,451 @@
+package com.example.domain
+
+import com.squareup.moshi.Json
+import com.squareup.moshi.JsonClass
+
+object PackageStatusHelper {
+    const val STATUS_UNPAID = "Unpaid"
+    const val STATUS_PAID = "Paid"
+
+    fun toDisplayStatus(rawStatus: String?): String {
+        val s = rawStatus?.lowercase()?.trim() ?: ""
+        return when (s) {
+            "cleared", "collected", "released", "paid" -> STATUS_PAID
+            else -> STATUS_UNPAID
+        }
+    }
+
+    fun toBackendStatus(displayStatus: String): String {
+        return if (displayStatus.equals(STATUS_PAID, ignoreCase = true)) "cleared" else "unpaid"
+    }
+}
+
+@JsonClass(generateAdapter = true)
+data class UserSession(
+    val id: String,
+    val name: String,
+    val email: String,
+    val role: UserRole,
+    val accessToken: String,
+    val refreshToken: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class CargoPackage(
+    @Json(name = "id") val id: String,
+    @Json(name = "tracking_number") val tracking_number: String = "",
+    @Json(name = "consignee") val consignee: String = "",
+    @Json(name = "phone") val phone: String? = null,
+    @Json(name = "origin") val origin: String? = null,
+    @Json(name = "dest") val dest: String? = null,
+    @Json(name = "destination") val destinationField: String? = null,
+    @Json(name = "descr") val descr: String? = null,
+    @Json(name = "description") val descriptionField: String? = null,
+    @Json(name = "mode") val mode: String = "Air Freight",
+    @Json(name = "cargo_category") val cargo_category: String? = "general",
+    @Json(name = "pcs") val pcs: Int? = 1,
+    @Json(name = "weight") val weight: Double? = 0.0,
+    @Json(name = "volume_cbm") val volume_cbm: Double? = 0.0,
+    @Json(name = "cost") val cost: Double? = 0.0,
+    @Json(name = "sales_rep") val sales_rep: String? = null,
+    @Json(name = "status") val status: String = "registered",
+    @Json(name = "registered_at") val registered_at: String? = null,
+    @Json(name = "imported_at") val imported_at: String? = null,
+    @Json(name = "paid_at") val paid_at: String? = null,
+    @Json(name = "cleared_at") val cleared_at: String? = null,
+    @Json(name = "collected_at") val collected_at: String? = null,
+    @Json(name = "payment_method") val payment_method: String? = null,
+    @Json(name = "payment_ref") val payment_ref: String? = null,
+    @Json(name = "manifest_id") val manifest_id: String? = null,
+    @Json(name = "manifest_name") val manifest_name: String? = null,
+    @Json(name = "warehouse_receipt") val warehouse_receipt: String? = null,
+    @Json(name = "unit_price_usd") val unit_price_usd: Double? = null,
+    @Json(name = "total_price_rmb") val total_price_rmb: Double? = null,
+    @Json(name = "total_price_usd") val total_price_usd: Double? = null,
+    @Json(name = "total_price_kes") val total_price_kes: Double? = null,
+    @Json(name = "payment_mode") val payment_mode: String? = null,
+    @Json(name = "billing_formula") val billing_formula: String? = null,
+    @Json(name = "billing_amount") val billing_amount: Double? = null,
+    @Json(name = "billing_currency") val billing_currency: String? = null,
+    @Json(name = "billing_rate") val billing_rate: Double? = null,
+    @Json(name = "item_description") val item_description: String? = null,
+    @Json(name = "container_position") val container_position: String? = null,
+    @Json(name = "manifest_data") val manifest_data: Map<String, Any?>? = null,
+    @Json(name = "cargo_lines") val cargo_lines: List<ManifestCargoLine>? = null
+) {
+    val child_packages: List<ManifestCargoLine>?
+        get() = cargo_lines
+
+    val trackingNumber: String
+        get() = tracking_number.ifEmpty { id }
+
+    val effectiveDestination: String
+        get() = dest ?: destinationField ?: "Nairobi, KE"
+
+    val effectiveDescription: String
+        get() = descriptionField ?: descr ?: item_description ?: "General Cargo"
+
+    val category: String
+        get() = (cargo_category ?: "general").lowercase()
+
+    val pieces: Int
+        get() = pcs ?: 1
+
+    val cbm: Double
+        get() = volume_cbm ?: 0.0
+
+    val displayStatus: String
+        get() = PackageStatusHelper.toDisplayStatus(status)
+
+    val isPaid: Boolean
+        get() = displayStatus == PackageStatusHelper.STATUS_PAID
+
+    val isClearedOrBeyond: Boolean
+        get() = isPaid
+
+    val canBeCollected: Boolean
+        get() = isPaid
+
+    val salesRep: String?
+        get() = sales_rep
+
+    val cargoLinesCount: Int
+        get() = cargo_lines?.size ?: 0
+
+    val isSeaGroup: Boolean
+        get() = (category == "sea" || mode.contains("sea", ignoreCase = true)) && !cargo_lines.isNullOrEmpty()
+}
+
+@JsonClass(generateAdapter = true)
+data class TrackingEvent(
+    @Json(name = "time") val time: String? = null,
+    @Json(name = "status") val status: String = "",
+    @Json(name = "location") val location: String? = null,
+    @Json(name = "source") val source: String = "DEX Hub"
+)
+
+@JsonClass(generateAdapter = true)
+data class TrackingResponse(
+    @Json(name = "trackingNumber") val trackingNumber: String = "",
+    @Json(name = "foundInSystem") val foundInSystem: Boolean = false,
+    @Json(name = "found_in_dex") val found_in_dex: Boolean? = null,
+    @Json(name = "latestStatus") val latestStatus: String? = null,
+    @Json(name = "events") val events: List<TrackingEvent> = emptyList(),
+    @Json(name = "provider") val provider: String? = null,
+    @Json(name = "externalCarrier") val externalCarrier: String? = null,
+    @Json(name = "internalTimeline") val internalTimeline: List<TrackingEvent> = emptyList(),
+    @Json(name = "externalTimeline") val externalTimeline: List<TrackingEvent> = emptyList(),
+    @Json(name = "chinaCarrierEn") val chinaCarrierEn: String? = null,
+    @Json(name = "chinaCarrierZh") val chinaCarrierZh: String? = null,
+    @Json(name = "originWarehouse") val originWarehouse: String? = null,
+    @Json(name = "destinationCity") val destinationCity: String? = null,
+    @Json(name = "consignee") val consignee: String? = null,
+    @Json(name = "weightKg") val weightKg: Double? = null,
+    @Json(name = "volumeCbm") val volumeCbm: Double? = null,
+    @Json(name = "pieces") val pieces: Int? = null,
+    @Json(name = "mode") val mode: String? = null,
+    @Json(name = "costKes") val costKes: Double? = null,
+    @Json(name = "isPaid") val isPaid: Boolean = false,
+    @Json(name = "flightDetails") val flightDetails: String? = null,
+    @Json(name = "progressStep") val progressStep: Int = 1,
+    @Json(name = "stepTitle") val stepTitle: String? = null,
+    @Json(name = "directCarrierUrl") val directCarrierUrl: String? = null,
+    @Json(name = "alreadyInKenyaSystem") val alreadyInKenyaSystem: Boolean = false,
+    @Json(name = "systemNotice") val systemNotice: String? = null,
+    @Json(name = "manual_lookup") val manual_lookup: Map<String, String>? = null
+) {
+    val isFoundInDex: Boolean
+        get() = found_in_dex == true || foundInSystem || alreadyInKenyaSystem
+}
+
+@JsonClass(generateAdapter = true)
+data class PaymentNotification(
+    @Json(name = "id") val id: String = "",
+    @Json(name = "notification_number") val notification_number: String? = null,
+    @Json(name = "evidence_type") val evidence_type: String? = "IMAGE_AND_TEXT",
+    @Json(name = "image_url") val image_url: String? = null,
+    @Json(name = "text_content") val text_content: String? = null,
+    @Json(name = "uploaded_by") val uploaded_by: String? = null,
+    @Json(name = "uploaded_at") val uploaded_at: String? = null,
+    @Json(name = "status") val status: String = "PENDING",
+    @Json(name = "mpesa_receipt") val mpesa_receipt: String? = null,
+    @Json(name = "result_code") val result_code: String? = null,
+    @Json(name = "result_desc") val result_desc: String? = null,
+    @Json(name = "amount") val amount: Double? = null,
+    @Json(name = "sender_phone") val sender_phone: String? = null,
+    @Json(name = "linked_package_ids") val linked_package_ids: List<String>? = null,
+    @Json(name = "linked_packages") val linked_packages: List<String>? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class PaymentEvidenceResponse(
+    @Json(name = "id") val id: String? = null,
+    @Json(name = "evidence_url") val evidence_url: String? = null,
+    @Json(name = "text_content") val text_content: String? = null,
+    @Json(name = "status") val status: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class PaymentAllocation(
+    @Json(name = "package_id") val package_id: String,
+    @Json(name = "amount") val amount: Double? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class LinkPaymentRequest(
+    @Json(name = "payment_notification_id") val payment_notification_id: String,
+    @Json(name = "allocations") val allocations: List<PaymentAllocation>
+)
+
+@JsonClass(generateAdapter = true)
+data class Commission(
+    @Json(name = "id") val id: String,
+    @Json(name = "package_id") val package_id: String? = null,
+    @Json(name = "tracking_number") val tracking_number: String? = null,
+    @Json(name = "employee_id") val employee_id: String? = null,
+    @Json(name = "employee_name") val employee_name: String? = null,
+    @Json(name = "role") val role: String? = null,
+    @Json(name = "amount") val amount: Double? = 0.0,
+    @Json(name = "status") val status: String? = "PENDING",
+    @Json(name = "created_at") val created_at: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class RevenueSummary(
+    @Json(name = "this_month_packages") val thisMonthPackages: Int = 0,
+    @Json(name = "this_month_cleared") val thisMonthCleared: Int = 0,
+    @Json(name = "pending_payments") val pendingPayments: Int = 0,
+    @Json(name = "total_revenue") val totalRevenue: Double = 0.0,
+    @Json(name = "cleared_released_value") val clearedReleasedValue: Double = 0.0,
+    @Json(name = "outstanding_value") val outstandingValue: Double = 0.0,
+    @Json(name = "active_staff") val activeStaff: Int = 0,
+    @Json(name = "employee_commissions") val employeeCommissions: List<EmployeeCommissionSummary> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class EmployeeCommissionSummary(
+    @Json(name = "employee_name") val employeeName: String = "",
+    @Json(name = "role") val role: String = "",
+    @Json(name = "amount") val amount: Double = 0.0,
+    @Json(name = "count") val count: Int = 0
+)
+
+@JsonClass(generateAdapter = true)
+data class ManifestCargoLine(
+    @Json(name = "warehouse_receipt") val warehouse_receipt: String? = null,
+    @Json(name = "receipt_number") val receipt_number: String? = null,
+    @Json(name = "pcs") val pcs: Double? = null,
+    @Json(name = "weight") val weight: Double? = null,
+    @Json(name = "cbm") val cbm: Double? = null,
+    @Json(name = "volume_cbm") val volume_cbm: Double? = null,
+    @Json(name = "item_description") val item_description: String? = null,
+    @Json(name = "container_position") val container_position: String? = null
+) {
+    val displayReceipt: String get() = warehouse_receipt ?: receipt_number ?: "N/A"
+    val displayPcs: Int get() = pcs?.toInt() ?: 1
+    val displayWeight: Double get() = weight ?: 0.0
+    val displayCbm: Double get() = cbm ?: volume_cbm ?: 0.0
+    val displayDescription: String get() = item_description ?: "Cargo item"
+    val displayPosition: String get() = container_position ?: "Standard"
+}
+
+typealias CargoPackageLine = ManifestCargoLine
+
+
+@JsonClass(generateAdapter = true)
+data class ManifestPackagePreview(
+    @Json(name = "row_number") val row_number: Int = 0,
+    @Json(name = "id") val id: String = "",
+    @Json(name = "tracking_number") val tracking_number: String = "",
+    @Json(name = "consignee") val consignee: String = "",
+    @Json(name = "pcs") val pcs: Double? = null,
+    @Json(name = "weight") val weight: Double? = null,
+    @Json(name = "volume_cbm") val volume_cbm: Double? = null,
+    @Json(name = "cost") val cost: Double? = null,
+    @Json(name = "unit_price_usd") val unit_price_usd: Double? = null,
+    @Json(name = "total_price_rmb") val total_price_rmb: Double? = null,
+    @Json(name = "total_price_usd") val total_price_usd: Double? = null,
+    @Json(name = "total_price_kes") val total_price_kes: Double? = null,
+    @Json(name = "payment_mode") val payment_mode: String? = null,
+    @Json(name = "billing_formula") val billing_formula: String? = null,
+    @Json(name = "billing_amount") val billing_amount: Double? = null,
+    @Json(name = "billing_currency") val billing_currency: String? = null,
+    @Json(name = "billing_rate") val billing_rate: Double? = null,
+    @Json(name = "item_description") val item_description: String? = null,
+    @Json(name = "container_position") val container_position: String? = null,
+    @Json(name = "warehouse_receipt") val warehouse_receipt: String? = null,
+    @Json(name = "manifest_data") val manifest_data: Map<String, Any?>? = null,
+    @Json(name = "issue") val issue: String? = null,
+    @Json(name = "date_and_signature") val date_and_signature: String? = null,
+    @Json(name = "child_packages") val child_packages: List<ManifestCargoLine>? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ManifestRow(
+    @Json(name = "tracking_number") val trackingNumber: String = "",
+    @Json(name = "customer_name") val customerName: String = "",
+    @Json(name = "phone") val phone: String? = null,
+    @Json(name = "description") val description: String? = null,
+    @Json(name = "pieces") val pieces: Int? = 1,
+    @Json(name = "weight") val weight: Double? = 0.0,
+    @Json(name = "cbm") val cbm: Double? = 0.0,
+    @Json(name = "price") val price: Double? = 0.0,
+    @Json(name = "freight_type") val freightType: String? = "Air",
+    @Json(name = "route") val route: String? = "Guangzhou -> Nairobi"
+)
+
+@JsonClass(generateAdapter = true)
+data class ManifestImportResponse(
+    @Json(name = "ok") val ok: Boolean? = null,
+    @Json(name = "category") val category: String? = null,
+    @Json(name = "total_rows") val total_rows: Int = 0,
+    @Json(name = "ready_rows") val ready_rows: Int = 0,
+    @Json(name = "duplicate_rows") val duplicate_rows: Int = 0,
+    @Json(name = "invalid_rows") val invalid_rows: Int = 0,
+    @Json(name = "imported_rows") val imported_rows: Int? = null,
+    @Json(name = "manifest_id") val manifest_id: String? = null,
+    @Json(name = "ready") val ready: List<ManifestPackagePreview> = emptyList(),
+    @Json(name = "duplicates") val duplicates: List<ManifestPackagePreview> = emptyList(),
+    @Json(name = "invalid") val invalid: List<ManifestPackagePreview> = emptyList(),
+    @Json(name = "valid_count") val validCount: Int = 0,
+    @Json(name = "duplicate_count") val duplicateCount: Int = 0,
+    @Json(name = "invalid_count") val invalidCount: Int = 0,
+    @Json(name = "rows") val rows: List<ManifestRow> = emptyList(),
+    @Json(name = "message") val message: String? = null,
+    @Json(name = "success") val success: Boolean = true
+) {
+    val effectiveTotalRows: Int
+        get() = if (total_rows > 0) total_rows else (ready_rows + duplicate_rows + invalid_rows).let {
+            if (it > 0) it else (validCount + duplicateCount + invalidCount)
+        }
+
+    val effectiveReadyRows: Int
+        get() = if (ready_rows > 0) ready_rows else (ready.size.takeIf { it > 0 } ?: validCount)
+
+    val effectiveDuplicateRows: Int
+        get() = if (duplicate_rows > 0) duplicate_rows else (duplicates.size.takeIf { it > 0 } ?: duplicateCount)
+
+    val effectiveInvalidRows: Int
+        get() = if (invalid_rows > 0) invalid_rows else (invalid.size.takeIf { it > 0 } ?: invalidCount)
+}
+
+@JsonClass(generateAdapter = true)
+data class Employee(
+    @Json(name = "id") val id: String = "",
+    @Json(name = "user_id") val userId: String? = null,
+    @Json(name = "employee_code") val employeeCode: String = "",
+    @Json(name = "full_name") val fullName: String = "",
+    @Json(name = "email") val email: String? = null,
+    @Json(name = "phone") val phone: String? = null,
+    @Json(name = "role") val role: String = "",
+    @Json(name = "commission_percentage") val commissionPercentage: Double = 0.0,
+    @Json(name = "is_active") val isActive: Boolean = true,
+    @Json(name = "created_at") val createdAt: String? = null
+) {
+    val name: String get() = fullName.ifBlank { email ?: employeeCode.ifBlank { "Staff" } }
+    val displayCode: String get() = employeeCode.ifBlank { "EMP" }
+}
+
+@JsonClass(generateAdapter = true)
+data class EmployeeListResponse(
+    @Json(name = "employees") val employees: List<Employee> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class EmployeeResponse(
+    @Json(name = "employee") val employee: Employee? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class CreateEmployeeRequest(
+    @Json(name = "full_name") val fullName: String,
+    @Json(name = "email") val email: String,
+    @Json(name = "password") val password: String,
+    @Json(name = "phone") val phone: String? = null,
+    @Json(name = "role") val role: String,
+    @Json(name = "commission_percentage") val commissionPercentage: Double = 0.0
+)
+
+@JsonClass(generateAdapter = true)
+data class SetActiveRequest(
+    @Json(name = "employee_id") val employeeId: String,
+    @Json(name = "is_active") val isActive: Boolean
+)
+
+@JsonClass(generateAdapter = true)
+data class DeleteEmployeeRequest(
+    @Json(name = "employee_id") val employeeId: String
+)
+
+@JsonClass(generateAdapter = true)
+data class DeleteEmployeeResponse(
+    @Json(name = "ok") val ok: Boolean = false,
+    @Json(name = "deleted") val deleted: Map<String, Any?>? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ApiErrorBody(
+    @Json(name = "error") val error: String? = null,
+    @Json(name = "message") val message: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class StkPushRequest(
+    @Json(name = "phone") val phone: String,
+    @Json(name = "amount") val amount: Int,
+    @Json(name = "tracking_number") val tracking_number: String,
+    @Json(name = "description") val description: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class StkPushResponse(
+    @Json(name = "ok") val ok: Boolean = false,
+    @Json(name = "notification_id") val notification_id: String = "",
+    @Json(name = "notification_number") val notification_number: String = "",
+    @Json(name = "checkout_request_id") val checkout_request_id: String? = null,
+    @Json(name = "merchant_request_id") val merchant_request_id: String? = null,
+    @Json(name = "customer_message") val customer_message: String? = null
+)
+
+sealed class MpesaPaymentResult {
+    data class Success(val receipt: String, val notificationId: String) : MpesaPaymentResult()
+    data class Failed(val reason: String) : MpesaPaymentResult()
+    data class Timeout(val notificationId: String) : MpesaPaymentResult()
+}
+
+@JsonClass(generateAdapter = true)
+data class EtimsSettings(
+    @Json(name = "trader_tin") val traderTin: String = "",
+    @Json(name = "branch_id") val branchId: String = "",
+    @Json(name = "device_serial") val deviceSerial: String = "",
+    @Json(name = "is_active") val isActive: Boolean = false,
+    @Json(name = "environment") val environment: String = "sandbox"
+)
+
+@JsonClass(generateAdapter = true)
+data class EtimsSubmitRequest(
+    @Json(name = "invoice_number") val invoiceNumber: String,
+    @Json(name = "customer_pin") val customerPin: String? = null,
+    @Json(name = "customer_name") val customerName: String,
+    @Json(name = "total_amount") val totalAmount: Double,
+    @Json(name = "tax_amount") val taxAmount: Double,
+    @Json(name = "items") val items: List<String> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class EtimsSubmitResponse(
+    @Json(name = "success") val success: Boolean = false,
+    @Json(name = "invoice_number") val invoiceNumber: String? = null,
+    @Json(name = "etims_receipt_number") val etimsReceiptNumber: String? = null,
+    @Json(name = "qr_code") val qrCode: String? = null,
+    @Json(name = "message") val message: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class Announcement(
+    @Json(name = "id") val id: String = "",
+    @Json(name = "title") val title: String = "",
+    @Json(name = "body") val body: String = "",
+    @Json(name = "target_role") val targetRole: String? = "all",
+    @Json(name = "created_at") val createdAt: String? = null
+)

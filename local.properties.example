@@ -1,0 +1,5 @@
+# local.properties.example — Template configuration for local builds
+# In local development, copy this to local.properties or set environment variables in .env
+SUPABASE_URL=https://bxbpuqzrbvkfrmwohqwd.supabase.co
+SUPABASE_ANON_KEY=sb_publishable_2aAwawQ3-zBwZTu3lE6n6Q__-g2fWsN
+BACKEND_BASE_URL=https://project--5e9b81ad-6c63-4331-af7a-01008019e17f.lovable.app
