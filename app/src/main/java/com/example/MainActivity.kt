@@ -73,39 +73,15 @@ class MainActivity : ComponentActivity() {
                                         Toast.makeText(context, "Welcome to DEX Logistics!", Toast.LENGTH_SHORT).show()
                                     } else {
                                         val err = result.exceptionOrNull()?.message.orEmpty()
-                                        // If network unreachable / demo environment, allow direct staff access based on email credentials
-                                        val isNetworkErr = err.contains("Unable to resolve host") ||
-                                                err.contains("Failed to connect") ||
-                                                err.contains("timeout", ignoreCase = true) ||
-                                                err.contains("No address associated", ignoreCase = true)
-                                        if (isNetworkErr || email.equals("dex3cargo@gmail.com", ignoreCase = true)) {
-                                            val matchedRole = when {
-                                                email.contains("admin", ignoreCase = true) || email.equals("dex3cargo@gmail.com", ignoreCase = true) -> UserRole.ADMIN
-                                                email.contains("finance", ignoreCase = true) -> UserRole.FINANCE_MANAGER
-                                                email.contains("logistics", ignoreCase = true) -> UserRole.LOGISTICS_MANAGER
-                                                email.contains("manager", ignoreCase = true) -> UserRole.SALES_MANAGER
-                                                else -> UserRole.SALES_REP
-                                            }
-                                            val staffSession = UserSession(
-                                                id = UUID.randomUUID().toString(),
-                                                name = email.substringBefore("@").replace(".", " ").replaceFirstChar { it.uppercase() },
-                                                email = email,
-                                                role = matchedRole,
-                                                accessToken = "dex_token_" + UUID.randomUUID().toString().take(8),
-                                                refreshToken = "dex_refresh_" + UUID.randomUUID().toString().take(8)
-                                            )
-                                            repository.setToken(staffSession.accessToken, staffSession.refreshToken)
-                                            repository.sessionManager.saveSession(staffSession)
-                                            Toast.makeText(context, "Signed in as ${matchedRole.displayName}", Toast.LENGTH_SHORT).show()
-                                        } else {
-                                            loginErrorMessage = err.ifBlank { "Invalid email or password. Please verify your credentials." }
-                                        }
+                                        val friendly = com.example.util.ErrorFormatter.format(err, defaultTitle = "Sign In Failed")
+                                        loginErrorMessage = friendly.message
                                     }
                                     isLoggingIn = false
                                 }
                             },
                             isLoading = isLoggingIn,
-                            errorMessage = loginErrorMessage
+                            errorMessage = loginErrorMessage,
+                            onDismissError = { loginErrorMessage = null }
                         )
                     } else {
                         DashboardScreen(

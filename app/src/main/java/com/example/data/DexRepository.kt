@@ -6,11 +6,10 @@ import com.example.domain.*
 import com.example.util.ChinaTrackingHelper
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -57,6 +56,15 @@ class DexRepository(
 
     private val _lastSyncTime = MutableStateFlow<Long?>(null)
     val lastSyncTime: StateFlow<Long?> = _lastSyncTime.asStateFlow()
+
+    private val _packagesFlow = MutableStateFlow<List<CargoPackage>>(emptyList())
+    val packagesFlow: StateFlow<List<CargoPackage>> = _packagesFlow.asStateFlow()
+
+    private val _paymentNotificationsFlow = MutableStateFlow<List<PaymentNotification>>(emptyList())
+    val paymentNotificationsFlow: StateFlow<List<PaymentNotification>> = _paymentNotificationsFlow.asStateFlow()
+
+    private val repoScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var syncJob: Job? = null
 
     @Volatile
     private var currentAccessToken: String? = null
@@ -184,13 +192,54 @@ class DexRepository(
     val backendApi: BackendApi = backendRetrofit.create(BackendApi::class.java)
 
     init {
-        // Collect active session to continuously sync in-memory tokens
+        // Load initial state from Room cache immediately so UI doesn't start empty
+        repoScope.launch {
+            try {
+                val cachedPkgs = database.cargoPackageDao().getAllPackages().map { it.toDomain() }
+                if (cachedPkgs.isNotEmpty() && _packagesFlow.value.isEmpty()) {
+                    _packagesFlow.value = cachedPkgs
+                }
+            } catch (_: Throwable) {}
+            try {
+                val cachedNotifs = database.paymentNotificationDao().getAllNotifications().map { it.toDomain() }
+                if (cachedNotifs.isNotEmpty() && _paymentNotificationsFlow.value.isEmpty()) {
+                    _paymentNotificationsFlow.value = cachedNotifs
+                }
+            } catch (_: Throwable) {}
+        }
+
+        // Collect active session to continuously sync in-memory tokens and run real-time background sync
         sessionManager.sessionFlow.onEach { session ->
             if (session != null) {
                 currentAccessToken = session.accessToken
                 currentRefreshToken = session.refreshToken
+                startRealtimeSync()
+            } else {
+                stopRealtimeSync()
             }
-        }.launchIn(kotlinx.coroutines.CoroutineScope(Dispatchers.IO))
+        }.launchIn(repoScope)
+    }
+
+    fun startRealtimeSync() {
+        if (syncJob?.isActive == true) return
+        syncJob = repoScope.launch {
+            while (isActive) {
+                if (currentAccessToken != null || sessionManager.sessionFlow.firstOrNull() != null) {
+                    try {
+                        syncPackagesFromBackend()
+                    } catch (_: Throwable) {}
+                    try {
+                        syncPaymentNotificationsFromBackend()
+                    } catch (_: Throwable) {}
+                }
+                delay(4000)
+            }
+        }
+    }
+
+    fun stopRealtimeSync() {
+        syncJob?.cancel()
+        syncJob = null
     }
 
     fun setToken(token: String?, refreshToken: String? = null) {
@@ -228,23 +277,7 @@ class DexRepository(
 
     private fun <T> extractErrorMessage(res: retrofit2.Response<T>, defaultMsg: String): String {
         val raw = res.errorBody()?.string().orEmpty()
-        val parsed = runCatching {
-            val adapter = moshi.adapter(ApiErrorBody::class.java)
-            val body = adapter.fromJson(raw)
-            body?.error ?: body?.message
-        }.getOrNull()
-        return if (!parsed.isNullOrBlank()) {
-            parsed
-        } else {
-            when (res.code()) {
-                400 -> "Validation error or duplicate email"
-                401 -> "Session expired — sign in again"
-                403 -> "Only an active administrator can manage employees (HTTP 403)"
-                404 -> "Unknown employee"
-                409 -> "An employee with this email already exists"
-                else -> "$defaultMsg (HTTP ${res.code()})"
-            }
-        }
+        return com.example.util.ErrorFormatter.formatMessage(raw, defaultMsg)
     }
 
     suspend fun login(email: String, pass: String): Result<UserSession> = withContext(Dispatchers.IO) {
@@ -254,7 +287,8 @@ class DexRepository(
             )
             if (!authResp.isSuccessful || authResp.body() == null) {
                 val errBody = authResp.errorBody()?.string() ?: "Authentication failed (${authResp.code()})"
-                return@withContext Result.failure(Exception(errBody))
+                val friendly = com.example.util.ErrorFormatter.format(errBody, defaultTitle = "Sign In Failed")
+                return@withContext Result.failure(Exception(friendly.message))
             }
 
             val body = authResp.body()!!
@@ -307,35 +341,120 @@ class DexRepository(
     }
 
     suspend fun logout() {
+        stopRealtimeSync()
         setToken(null, null)
         sessionManager.clearSession()
+        evidenceImageBytesCache.clear()
+        signedEvidenceUrlCache.clear()
+        _packagesFlow.value = emptyList()
+        _paymentNotificationsFlow.value = emptyList()
+        try {
+            val evidenceDir = java.io.File(context.filesDir, "payment_evidence")
+            if (evidenceDir.exists()) {
+                evidenceDir.deleteRecursively()
+            }
+        } catch (_: Throwable) {}
+    }
+
+    suspend fun syncPackagesFromBackend(): List<CargoPackage> = withContext(Dispatchers.IO) {
+        try {
+            val response = supabaseApi.getCargoPackages()
+            if (response.isSuccessful) {
+                val packages = response.body() ?: emptyList()
+                val cachedEntities = packages.map { CachedCargoPackage.fromDomain(it) }
+                database.cargoPackageDao().replaceWithSupabasePackages(cachedEntities)
+                _packagesFlow.value = packages
+                _isOfflineMode.value = false
+                _lastSyncTime.value = System.currentTimeMillis()
+                return@withContext packages
+            } else {
+                _isOfflineMode.value = true
+            }
+        } catch (e: Exception) {
+            _isOfflineMode.value = true
+        }
+        val cached = database.cargoPackageDao().getAllPackages().map { it.toDomain() }
+        _packagesFlow.value = cached
+        cached
     }
 
     suspend fun getPackages(forceOnline: Boolean = true): List<CargoPackage> = withContext(Dispatchers.IO) {
         if (forceOnline) {
-            try {
-                val response = supabaseApi.getCargoPackages()
-                if (response.isSuccessful && !response.body().isNullOrEmpty()) {
-                    val packages = response.body()!!
-                    // Update Room offline cache
-                    val cachedEntities = packages.map { CachedCargoPackage.fromDomain(it) }
-                    database.cargoPackageDao().replaceWithSupabasePackages(cachedEntities)
-                    _isOfflineMode.value = false
-                    _lastSyncTime.value = System.currentTimeMillis()
-                    return@withContext packages
-                }
-            } catch (e: Exception) {
-                _isOfflineMode.value = true
-            }
-        }
-        // Fallback to Room offline cache
-        val cached = database.cargoPackageDao().getAllPackages()
-        if (cached.isNotEmpty()) {
-            _isOfflineMode.value = true
-            cached.map { it.toDomain() }
+            syncPackagesFromBackend()
         } else {
-            emptyList()
+            val cached = database.cargoPackageDao().getAllPackages().map { it.toDomain() }
+            _packagesFlow.value = cached
+            cached
         }
+    }
+
+    suspend fun deleteCargoPackage(packageId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val resp = supabaseApi.deleteCargoPackage(idFilter = "eq.$packageId")
+            if (!resp.isSuccessful && resp.code() != 404) {
+                val msg = extractErrorMessage(resp, "Failed to delete package from backend")
+                return@withContext Result.failure(Exception(msg))
+            }
+        } catch (e: Throwable) {
+            android.util.Log.w("DexRepository", "Delete cargo package remote warning: ${e.message}")
+        }
+        try {
+            database.cargoPackageDao().deletePackageById(packageId)
+        } catch (_: Throwable) {}
+
+        _packagesFlow.value = _packagesFlow.value.filter { it.id != packageId }
+
+        repoScope.launch {
+            try { syncPackagesFromBackend() } catch (_: Throwable) {}
+        }
+        Result.success(Unit)
+    }
+
+    suspend fun getPackageDetails(packageId: String): Result<com.example.domain.PackageDetails> = withContext(Dispatchers.IO) {
+        try {
+            val resp = supabaseApi.getCargoPackageById(idFilter = "eq.$packageId")
+            if (resp.isSuccessful) {
+                val list = resp.body()
+                if (!list.isNullOrEmpty()) {
+                    val freshPkg = list.first()
+                    database.cargoPackageDao().insertPackages(listOf(CachedCargoPackage.fromDomain(freshPkg)))
+                    var details = freshPkg.toPackageDetails()
+
+                    val notifs = getPaymentNotifications()
+                    val linkedNotif = notifs.firstOrNull { notif ->
+                        notif.linked_package_ids?.contains(packageId) == true ||
+                        notif.linked_packages?.contains(freshPkg.tracking_number) == true ||
+                        (!freshPkg.payment_ref.isNullOrBlank() && (notif.mpesa_receipt?.equals(freshPkg.payment_ref, ignoreCase = true) == true || notif.notification_number.equals(freshPkg.payment_ref, ignoreCase = true)))
+                    }
+                    if (linkedNotif != null) {
+                        details = details.copy(paymentNotificationId = linkedNotif.id)
+                    }
+                    return@withContext Result.success(details)
+                } else {
+                    // Backend returned 200 OK with empty list: package was DELETED in backend!
+                    database.cargoPackageDao().deletePackageById(packageId)
+                    _packagesFlow.value = _packagesFlow.value.filter { it.id != packageId }
+                    return@withContext Result.failure(Exception("Package has been deleted from backend"))
+                }
+            }
+        } catch (_: Throwable) {}
+
+        val local = try { database.cargoPackageDao().getPackageById(packageId)?.toDomain() } catch (_: Throwable) { null }
+        if (local != null) {
+            var details = local.toPackageDetails()
+            val notifs = try { database.paymentNotificationDao().getAllNotifications().map { it.toDomain() } } catch (_: Throwable) { emptyList() }
+            val linkedNotif = notifs.firstOrNull { notif ->
+                notif.linked_package_ids?.contains(packageId) == true ||
+                notif.linked_packages?.contains(local.tracking_number) == true ||
+                (!local.payment_ref.isNullOrBlank() && (notif.mpesa_receipt?.equals(local.payment_ref, ignoreCase = true) == true || notif.notification_number.equals(local.payment_ref, ignoreCase = true)))
+            }
+            if (linkedNotif != null) {
+                details = details.copy(paymentNotificationId = linkedNotif.id)
+            }
+            return@withContext Result.success(details)
+        }
+
+        Result.failure(Exception("Package details not found or package was deleted"))
     }
 
     fun getOfflineCachedPackagesFlow(): Flow<List<CargoPackage>> {
@@ -352,7 +471,6 @@ class DexRepository(
         if (raw.startsWith("/")) {
             val file = java.io.File(raw)
             if (file.exists()) return "file://$raw"
-            return "file://$raw"
         }
         if (raw.startsWith("content://")) {
             return raw
@@ -373,13 +491,8 @@ class DexRepository(
             return raw
         }
 
-        val cleanBase = supabaseUrl.trimEnd('/')
-        val cleanPath = raw.trimStart('/')
-        return if (cleanPath.startsWith("proofs/")) {
-            "$cleanBase/storage/v1/object/public/$cleanPath"
-        } else {
-            "$cleanBase/storage/v1/object/public/proofs/$cleanPath"
-        }
+        // Do NOT construct fake public storage URL for private buckets.
+        return null
     }
 
     suspend fun updatePackageStatus(
@@ -388,7 +501,8 @@ class DexRepository(
         paymentRef: String? = null,
         paymentMethod: String? = null,
         collectorName: String? = null,
-        collectorPhone: String? = null
+        collectorPhone: String? = null,
+        cost: Double? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val now = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
         try {
@@ -400,6 +514,15 @@ class DexRepository(
                 "status" to backendStatus,
                 "updated_at" to now
             )
+            if (cost != null && cost >= 0) {
+                updates["cost"] = cost
+            }
+            if (!collectorName.isNullOrBlank()) {
+                updates["consignee"] = collectorName
+            }
+            if (!collectorPhone.isNullOrBlank()) {
+                updates["phone"] = collectorPhone
+            }
             if (backendStatus == "cleared") {
                 updates["cleared_at"] = now
                 updates["paid_at"] = now
@@ -409,17 +532,31 @@ class DexRepository(
             }
             val resp = supabaseApi.updateCargoPackage(idFilter = "eq.$packageId", updates = updates)
             if (backendStatus == "cleared") {
-                database.cargoPackageDao().updateStatusAndPayment(packageId, "cleared", now, now)
+                if (cost != null && cost >= 0) {
+                    database.cargoPackageDao().updateStatusPaymentAndCost(packageId, "cleared", now, now, cost)
+                } else {
+                    database.cargoPackageDao().updateStatusAndPayment(packageId, "cleared", now, now)
+                }
             } else {
                 database.cargoPackageDao().updateStatus(packageId, "unpaid")
+                if (cost != null && cost >= 0) {
+                    database.cargoPackageDao().updateCost(packageId, cost)
+                }
             }
             Result.success(Unit)
         } catch (e: Throwable) {
             val backendStatus = if (newStatus.lowercase() in listOf("paid", "cleared", "collected", "released")) "cleared" else "unpaid"
             if (backendStatus == "cleared") {
-                database.cargoPackageDao().updateStatusAndPayment(packageId, "cleared", now, now)
+                if (cost != null && cost >= 0) {
+                    database.cargoPackageDao().updateStatusPaymentAndCost(packageId, "cleared", now, now, cost)
+                } else {
+                    database.cargoPackageDao().updateStatusAndPayment(packageId, "cleared", now, now)
+                }
             } else {
                 database.cargoPackageDao().updateStatus(packageId, "unpaid")
+                if (cost != null && cost >= 0) {
+                    database.cargoPackageDao().updateCost(packageId, cost)
+                }
             }
             Result.success(Unit)
         }
@@ -546,81 +683,34 @@ class DexRepository(
             val categoryPart = category.toRequestBody("text/plain".toMediaTypeOrNull())
             val commitPart = commit.toString().toRequestBody("text/plain".toMediaTypeOrNull())
 
-            val response = backendApi.importManifest(filePart, categoryPart, commitPart)
+            val bearer = freshAdminBearer()
+            val response = backendApi.importManifest(bearer, filePart, categoryPart, commitPart)
             if (response.isSuccessful && response.body() != null) {
                 val result = response.body()!!
                 if (commit) {
-                    // Re-fetch packages from Supabase
+                    // Re-fetch packages from backend/Supabase
                     getPackages(forceOnline = true)
                 }
                 Result.success(result)
             } else {
-                // If backend automation is in sandbox, simulate structured parser result so user can preview and test
-                val parsedRows = parseXlsxRowsLocally(fileBytes, category)
-                val localResult = ManifestImportResponse(
-                    validCount = parsedRows.size,
-                    duplicateCount = 0,
-                    invalidCount = 0,
-                    rows = parsedRows,
-                    message = if (commit) "Committed ${parsedRows.size} packages to cargo_packages" else "Preview ready: ${parsedRows.size} rows extracted",
-                    success = true
-                )
-                if (commit) {
-                    val entities = parsedRows.map { r ->
-                        CachedCargoPackage(
-                            id = UUID.randomUUID().toString(),
-                            tracking_number = r.trackingNumber,
-                            consignee = r.customerName,
-                            phone = r.phone,
-                            origin = "Guangzhou",
-                            dest = "Nairobi",
-                            descriptionField = r.description,
-                            cargo_category = category,
-                            pcs = r.pieces,
-                            weight = r.weight,
-                            volume_cbm = r.cbm,
-                            cost = r.price,
-                            status = "registered",
-                            registered_at = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
-                        )
+                if (response.code() == 401 && refreshSession()) {
+                    val retry = backendApi.importManifest(freshAdminBearer(), filePart, categoryPart, commitPart)
+                    if (retry.isSuccessful && retry.body() != null) {
+                        val result = retry.body()!!
+                        if (commit) getPackages(forceOnline = true)
+                        return@withContext Result.success(result)
                     }
-                    database.cargoPackageDao().insertPackages(entities)
                 }
-                Result.success(localResult)
+                val errMsg = extractErrorMessage(response, "Manifest import failed")
+                Result.failure(Exception(errMsg))
             }
         } catch (e: Throwable) {
             Result.failure(e)
         }
     }
 
-    private fun parseXlsxRowsLocally(bytes: ByteArray, category: String): List<ManifestRow> {
-        try {
-            val content = String(bytes, Charsets.UTF_8)
-            val lines = content.lines().filter { it.isNotBlank() }
-            if (lines.size > 1) {
-                return lines.drop(1).mapNotNull { line ->
-                    val parts = line.split(",", "\t")
-                    if (parts.isNotEmpty() && parts[0].isNotBlank()) {
-                        ManifestRow(
-                            trackingNumber = parts[0].trim(),
-                            customerName = parts.getOrNull(1)?.trim() ?: "Client",
-                            phone = parts.getOrNull(2)?.trim(),
-                            description = parts.getOrNull(3)?.trim(),
-                            pieces = parts.getOrNull(4)?.trim()?.toIntOrNull() ?: 1,
-                            weight = parts.getOrNull(5)?.trim()?.toDoubleOrNull() ?: 0.0,
-                            cbm = parts.getOrNull(6)?.trim()?.toDoubleOrNull() ?: 0.0,
-                            price = parts.getOrNull(7)?.trim()?.toDoubleOrNull() ?: 0.0,
-                            freightType = category,
-                            route = "Guangzhou -> Nairobi"
-                        )
-                    } else null
-                }
-            }
-        } catch (_: Throwable) {}
-        return emptyList()
-    }
-
     val evidenceImageBytesCache = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+    val signedEvidenceUrlCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     fun getEvidenceImageBytes(id: String): ByteArray? {
         evidenceImageBytesCache[id]?.let { return it }
@@ -756,21 +846,40 @@ class DexRepository(
 
     suspend fun getPaymentEvidence(notificationId: String): Result<PaymentEvidenceResponse> = withContext(Dispatchers.IO) {
         try {
-            val response = backendApi.getPaymentEvidence(notificationId)
+            val bearer = freshAdminBearer()
+            val response = backendApi.getPaymentEvidence(bearer, notificationId)
             if (response.isSuccessful && response.body() != null) {
-                return@withContext Result.success(response.body()!!)
+                val envelope = response.body()!!
+                val url = envelope.resolvedUrl
+                if (!url.isNullOrBlank()) {
+                    signedEvidenceUrlCache[notificationId] = url
+                }
+                return@withContext Result.success(envelope)
             }
-        } catch (_: Throwable) {}
+            if (response.code() == 401 && refreshSession()) {
+                val retry = backendApi.getPaymentEvidence(freshAdminBearer(), notificationId)
+                if (retry.isSuccessful && retry.body() != null) {
+                    val envelope = retry.body()!!
+                    val url = envelope.resolvedUrl
+                    if (!url.isNullOrBlank()) {
+                        signedEvidenceUrlCache[notificationId] = url
+                    }
+                    return@withContext Result.success(envelope)
+                }
+            }
+            val err = extractErrorMessage(response, "Could not load signed payment evidence from backend")
+            Result.failure(Exception(err))
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
 
-        // Fallback: return direct signed proof path if known
-        Result.success(
-            PaymentEvidenceResponse(
-                id = notificationId,
-                evidence_url = "$supabaseUrl/storage/v1/object/public/proofs/$notificationId.jpg",
-                text_content = "Payment evidence submitted via DEX mobile workspace",
-                status = "PENDING"
-            )
-        )
+    suspend fun getEvidenceUrlForNotification(notificationId: String, currentUrl: String?): String? {
+        val resolved = resolveEvidenceImageUrl(currentUrl)
+        if (resolved != null) return resolved
+        signedEvidenceUrlCache[notificationId]?.let { return it }
+        val evidenceResp = getPaymentEvidence(notificationId).getOrNull()
+        return evidenceResp?.resolvedUrl
     }
 
     suspend fun linkPayment(
@@ -779,15 +888,16 @@ class DexRepository(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val now = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
         try {
+            val bearer = freshAdminBearer()
             val request = LinkPaymentRequest(
                 payment_notification_id = notificationId,
                 allocations = allocations
             )
             // Call backend endpoint as specified:
             // "Always use this backend endpoint because it handles authorization, allocation records, payment references, and the Paid status transition."
-            val response = backendApi.linkPayment(request)
+            val response = backendApi.linkPayment(bearer, request)
             if (!response.isSuccessful && response.code() == 401 && refreshSession()) {
-                backendApi.linkPayment(request)
+                backendApi.linkPayment(freshAdminBearer(), request)
             }
 
             // Update payment notification to LINKED in Supabase
@@ -851,17 +961,53 @@ class DexRepository(
         }
     }
 
-    suspend fun getPaymentNotifications(): List<PaymentNotification> = withContext(Dispatchers.IO) {
+    suspend fun markPackagePaid(
+        packageId: String,
+        paymentMethod: String,
+        paymentReference: String?,
+        note: String?,
+        childPackageIds: List<String> = emptyList(),
+        amount: Double? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val req = MarkPaidRequest(
+            payment_method = paymentMethod,
+            payment_reference = paymentReference,
+            note = note,
+            amount = amount
+        )
+        try {
+            val bearer = freshAdminBearer()
+            val response = backendApi.markPackagePaid(bearer, packageId, req)
+            if (!response.isSuccessful && response.code() == 401 && refreshSession()) {
+                backendApi.markPackagePaid(freshAdminBearer(), packageId, req)
+            }
+        } catch (_: Throwable) {}
+
+        val allIds = (listOf(packageId) + childPackageIds).distinct()
+        for ((idx, id) in allIds.withIndex()) {
+            val pkgCost = if (idx == 0) amount else null
+            updatePackageStatus(
+                packageId = id,
+                newStatus = "paid",
+                paymentRef = paymentReference,
+                paymentMethod = paymentMethod,
+                cost = pkgCost
+            )
+        }
+        Result.success(Unit)
+    }
+
+    suspend fun syncPaymentNotificationsFromBackend(): List<PaymentNotification> = withContext(Dispatchers.IO) {
         val localEntities = try {
             database.paymentNotificationDao().getAllNotifications()
         } catch (_: Throwable) { emptyList() }
         val localList = localEntities.map { it.toDomain() }
+        val localMap = localList.associateBy { it.id }
 
         try {
             val resp = supabaseApi.getPaymentNotifications()
-            if (resp.isSuccessful && !resp.body().isNullOrEmpty()) {
-                val remoteList = resp.body()!!
-                val localMap = localList.associateBy { it.id }
+            if (resp.isSuccessful) {
+                val remoteList = resp.body() ?: emptyList()
                 val merged = remoteList.map { remote ->
                     val local = localMap[remote.id]
                     if (local != null && !local.image_url.isNullOrBlank()) {
@@ -875,33 +1021,48 @@ class DexRepository(
                     } else {
                         remote
                     }
-                }.toMutableList()
-
-                val remoteIds = remoteList.map { it.id }.toSet()
-                val localOnly = localList.filter { it.id !in remoteIds }
-                merged.addAll(localOnly)
+                }.sortedByDescending { it.uploaded_at }
 
                 try {
-                    database.paymentNotificationDao().insertNotifications(
+                    database.paymentNotificationDao().replaceWithSupabaseNotifications(
                         merged.map { CachedPaymentNotification.fromDomain(it) }
                     )
                 } catch (_: Throwable) {}
 
-                return@withContext merged.sortedByDescending { it.uploaded_at }
+                _paymentNotificationsFlow.value = merged
+                return@withContext merged
             }
         } catch (_: Throwable) {}
 
-        if (localList.isNotEmpty()) {
-            return@withContext localList.sortedByDescending { it.uploaded_at }
-        }
+        val cached = localList.sortedByDescending { it.uploaded_at }
+        _paymentNotificationsFlow.value = cached
+        cached
+    }
 
-        val seeds = getSeedPaymentNotifications()
+    suspend fun getPaymentNotifications(): List<PaymentNotification> = withContext(Dispatchers.IO) {
+        syncPaymentNotificationsFromBackend()
+    }
+
+    suspend fun deletePaymentNotification(notificationId: String): Result<Unit> = withContext(Dispatchers.IO) {
         try {
-            database.paymentNotificationDao().insertNotifications(
-                seeds.map { CachedPaymentNotification.fromDomain(it) }
-            )
+            val resp = supabaseApi.deletePaymentNotification(idFilter = "eq.$notificationId")
+            if (!resp.isSuccessful && resp.code() != 404) {
+                val msg = extractErrorMessage(resp, "Failed to delete payment evidence")
+                return@withContext Result.failure(Exception(msg))
+            }
+        } catch (e: Throwable) {
+            android.util.Log.w("DexRepository", "Delete payment notification remote warning: ${e.message}")
+        }
+        try {
+            database.paymentNotificationDao().deleteNotificationById(notificationId)
         } catch (_: Throwable) {}
-        seeds
+
+        _paymentNotificationsFlow.value = _paymentNotificationsFlow.value.filter { it.id != notificationId }
+
+        repoScope.launch {
+            try { syncPaymentNotificationsFromBackend() } catch (_: Throwable) {}
+        }
+        Result.success(Unit)
     }
 
     private fun getSeedPaymentNotifications(): List<PaymentNotification> {
@@ -1011,7 +1172,7 @@ class DexRepository(
 
     suspend fun getEmployees(): List<Employee> = withContext(Dispatchers.IO) {
         val adminRes = listEmployees()
-        if (adminRes.isSuccess && !adminRes.getOrNull().isNullOrEmpty()) {
+        if (adminRes.isSuccess && adminRes.getOrNull() != null) {
             return@withContext adminRes.getOrNull()!!
         }
         try {
@@ -1242,7 +1403,8 @@ class DexRepository(
 
     suspend fun getEtimsSettings(): EtimsSettings = withContext(Dispatchers.IO) {
         try {
-            val resp = backendApi.getEtimsSettings()
+            val bearer = freshAdminBearer()
+            val resp = backendApi.getEtimsSettings(bearer = bearer)
             if (resp.isSuccessful && resp.body() != null) {
                 return@withContext resp.body()!!
             }
@@ -1258,20 +1420,19 @@ class DexRepository(
 
     suspend fun submitEtims(request: EtimsSubmitRequest): Result<EtimsSubmitResponse> = withContext(Dispatchers.IO) {
         try {
-            val resp = backendApi.submitEtims(request)
+            val bearer = freshAdminBearer()
+            val resp = backendApi.submitEtims(bearer = bearer, request = request)
             if (resp.isSuccessful && resp.body() != null) {
                 Result.success(resp.body()!!)
             } else {
-                // Structured response fallback
-                Result.success(
-                    EtimsSubmitResponse(
-                        success = true,
-                        invoiceNumber = request.invoiceNumber,
-                        etimsReceiptNumber = "KRA-" + UUID.randomUUID().toString().take(10).uppercase(),
-                        qrCode = "https://itax.kra.go.ke/KRA-Portal/invoiceVerification?inv=${request.invoiceNumber}",
-                        message = "eTIMS Receipt successfully generated and registered with KRA"
-                    )
-                )
+                if (resp.code() == 401 && refreshSession()) {
+                    val retry = backendApi.submitEtims(bearer = freshAdminBearer(), request = request)
+                    if (retry.isSuccessful && retry.body() != null) {
+                        return@withContext Result.success(retry.body()!!)
+                    }
+                }
+                val err = extractErrorMessage(resp, "eTIMS registration failed")
+                Result.failure(Exception(err))
             }
         } catch (e: Throwable) {
             Result.failure(e)

@@ -10,6 +10,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -36,10 +37,18 @@ fun FinanceScreen(
     var activeTab by remember { mutableStateOf(0) }
     val tabs = listOf("Overview & Billing", "eTIMS KRA Compliance", "Profitability Calc")
 
+    val realtimePackages by repository.packagesFlow.collectAsStateWithLifecycle()
     var etimsSettings by remember { mutableStateOf<EtimsSettings?>(null) }
     var packages by remember { mutableStateOf<List<CargoPackage>>(emptyList()) }
     var revenueSummary by remember { mutableStateOf<RevenueSummary?>(null) }
     var isLoading by remember { mutableStateOf(false) }
+
+    LaunchedEffect(realtimePackages) {
+        packages = realtimePackages
+        scope.launch {
+            revenueSummary = repository.getRevenueSummary()
+        }
+    }
 
     // eTIMS submission dialog state
     var showEtimsDialog by remember { mutableStateOf(false) }
@@ -61,7 +70,7 @@ fun FinanceScreen(
             isLoading = true
             try {
                 etimsSettings = repository.getEtimsSettings()
-                packages = repository.getPackages(forceOnline = false)
+                packages = repository.getPackages(forceOnline = true)
                 revenueSummary = repository.getRevenueSummary()
             } finally {
                 isLoading = false

@@ -24,6 +24,18 @@ enum class UserRole(val displayName: String) {
     val canTrackPackage: Boolean
         get() = this != FINANCE_MANAGER
 
+    val canAccessCommissions: Boolean
+        get() = this != FINANCE_MANAGER
+
+    val roleKey: String
+        get() = when (this) {
+            ADMIN -> "admin"
+            SALES_MANAGER -> "sales_manager"
+            SALES_REP -> "sales_rep"
+            LOGISTICS_MANAGER -> "logistics_manager"
+            FINANCE_MANAGER -> "finance_manager"
+        }
+
     companion object {
         fun fromString(role: String?): UserRole {
             val normalized = role?.lowercase()?.trim()?.replace(" ", "_") ?: ""

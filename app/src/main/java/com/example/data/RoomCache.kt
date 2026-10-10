@@ -35,10 +35,22 @@ data class CachedCargoPackage(
     val payment_ref: String? = null,
     val manifest_id: String? = null,
     val manifest_name: String? = null,
+    val warehouse_receipt: String? = null,
+    val unit_price_usd: Double? = null,
+    val total_price_rmb: Double? = null,
+    val total_price_usd: Double? = null,
+    val total_price_kes: Double? = null,
+    val payment_mode: String? = null,
+    val billing_formula: String? = null,
+    val billing_amount: Double? = null,
+    val billing_currency: String? = null,
+    val billing_rate: Double? = null,
+    val item_description: String? = null,
+    val container_position: String? = null,
     val cached_at: Long = System.currentTimeMillis()
 ) {
     val isClearedOrBeyond: Boolean
-        get() = status.lowercase() in listOf("cleared", "collected", "released")
+        get() = status.lowercase() in listOf("cleared", "collected", "released", "paid")
 
     fun toDomain(): CargoPackage = CargoPackage(
         id = id,
@@ -66,7 +78,19 @@ data class CachedCargoPackage(
         payment_method = payment_method,
         payment_ref = payment_ref,
         manifest_id = manifest_id,
-        manifest_name = manifest_name
+        manifest_name = manifest_name,
+        warehouse_receipt = warehouse_receipt,
+        unit_price_usd = unit_price_usd,
+        total_price_rmb = total_price_rmb,
+        total_price_usd = total_price_usd,
+        total_price_kes = total_price_kes,
+        payment_mode = payment_mode,
+        billing_formula = billing_formula,
+        billing_amount = billing_amount,
+        billing_currency = billing_currency,
+        billing_rate = billing_rate,
+        item_description = item_description,
+        container_position = container_position
     )
 
     companion object {
@@ -97,6 +121,18 @@ data class CachedCargoPackage(
             payment_ref = pkg.payment_ref,
             manifest_id = pkg.manifest_id,
             manifest_name = pkg.manifest_name,
+            warehouse_receipt = pkg.warehouse_receipt,
+            unit_price_usd = pkg.unit_price_usd,
+            total_price_rmb = pkg.total_price_rmb,
+            total_price_usd = pkg.total_price_usd,
+            total_price_kes = pkg.total_price_kes,
+            payment_mode = pkg.payment_mode,
+            billing_formula = pkg.billing_formula,
+            billing_amount = pkg.billing_amount,
+            billing_currency = pkg.billing_currency,
+            billing_rate = pkg.billing_rate,
+            item_description = pkg.item_description,
+            container_position = pkg.container_position,
             cached_at = System.currentTimeMillis()
         )
     }
@@ -120,21 +156,37 @@ interface CargoPackageDao {
     @Query("DELETE FROM cached_cargo_packages")
     suspend fun clearAll()
 
+    @Query("DELETE FROM cached_cargo_packages WHERE id = :id")
+    suspend fun deletePackageById(id: String)
+
     @Transaction
     suspend fun replaceWithSupabasePackages(packages: List<CachedCargoPackage>) {
+        if (packages.isEmpty()) {
+            clearAll()
+            return
+        }
         val existing = getAllPackages().associateBy { it.id }
-        val protectedStatuses = setOf("cleared", "collected", "released")
+        val protectedStatuses = setOf("cleared", "collected", "released", "paid")
 
         val merged = packages.map { newPkg ->
             val prev = existing[newPkg.id]
             if (prev != null && prev.status.lowercase() in protectedStatuses && newPkg.status.lowercase() !in protectedStatuses) {
-                newPkg.copy(status = prev.status)
+                newPkg.copy(
+                    status = prev.status,
+                    cost = prev.cost ?: newPkg.cost,
+                    paid_at = prev.paid_at ?: newPkg.paid_at,
+                    cleared_at = prev.cleared_at ?: newPkg.cleared_at
+                )
+            } else if (prev != null && prev.status.lowercase() in protectedStatuses && prev.cost != null && prev.cost > 0) {
+                newPkg.copy(cost = prev.cost)
             } else {
                 newPkg
             }
         }
         clearAll()
-        insertPackages(merged)
+        if (merged.isNotEmpty()) {
+            insertPackages(merged)
+        }
     }
 
     @Query("UPDATE cached_cargo_packages SET status = :status WHERE id = :id")
@@ -142,6 +194,12 @@ interface CargoPackageDao {
 
     @Query("UPDATE cached_cargo_packages SET status = :status, paid_at = :paidAt, cleared_at = :clearedAt WHERE id = :id")
     suspend fun updateStatusAndPayment(id: String, status: String, paidAt: String?, clearedAt: String?)
+
+    @Query("UPDATE cached_cargo_packages SET cost = :cost WHERE id = :id")
+    suspend fun updateCost(id: String, cost: Double)
+
+    @Query("UPDATE cached_cargo_packages SET status = :status, paid_at = :paidAt, cleared_at = :clearedAt, cost = :cost WHERE id = :id")
+    suspend fun updateStatusPaymentAndCost(id: String, status: String, paidAt: String?, clearedAt: String?, cost: Double)
 }
 
 @Entity(tableName = "inbound_watch_packages")
@@ -185,6 +243,9 @@ data class CachedPaymentNotification(
     val mpesa_receipt: String? = null,
     val amount: Double? = null,
     val sender_phone: String? = null,
+    val note: String? = null,
+    val evidence_kind: String? = null,
+    val has_image: Boolean? = null,
     val linked_package_ids: String? = null,
     val linked_packages: String? = null,
     val cached_at: Long = System.currentTimeMillis()
@@ -204,6 +265,9 @@ data class CachedPaymentNotification(
             mpesa_receipt = mpesa_receipt,
             amount = amount,
             sender_phone = sender_phone,
+            note = note,
+            evidence_kind = evidence_kind,
+            has_image = has_image ?: (!resolvedImage.isNullOrBlank()),
             linked_package_ids = linked_package_ids?.split(",")?.filter { it.isNotBlank() },
             linked_packages = linked_packages?.split(",")?.filter { it.isNotBlank() }
         )
@@ -228,6 +292,9 @@ data class CachedPaymentNotification(
                 mpesa_receipt = p.mpesa_receipt,
                 amount = p.amount,
                 sender_phone = p.sender_phone,
+                note = p.note,
+                evidence_kind = p.evidence_kind,
+                has_image = p.has_image ?: (!p.image_url.isNullOrBlank()),
                 linked_package_ids = p.linked_package_ids?.joinToString(","),
                 linked_packages = p.linked_packages?.joinToString(",")
             )
@@ -251,11 +318,25 @@ interface PaymentNotificationDao {
 
     @Query("UPDATE cached_payment_notifications SET status = :status, linked_package_ids = :linkedIds, linked_packages = :linkedPackages WHERE id = :id")
     suspend fun updateLinked(id: String, status: String, linkedIds: String, linkedPackages: String)
+
+    @Query("DELETE FROM cached_payment_notifications")
+    suspend fun deleteAllNotifications()
+
+    @Query("DELETE FROM cached_payment_notifications WHERE id = :id")
+    suspend fun deleteNotificationById(id: String)
+
+    @Transaction
+    suspend fun replaceWithSupabaseNotifications(notifications: List<CachedPaymentNotification>) {
+        deleteAllNotifications()
+        if (notifications.isNotEmpty()) {
+            insertNotifications(notifications)
+        }
+    }
 }
 
 @Database(
     entities = [CachedCargoPackage::class, InboundWatchPackage::class, CachedPaymentNotification::class],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {

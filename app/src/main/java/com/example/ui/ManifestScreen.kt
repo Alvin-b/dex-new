@@ -29,7 +29,9 @@ import com.example.domain.ManifestImportResponse
 import com.example.domain.ManifestPackagePreview
 import com.example.domain.ManifestRow
 import com.example.domain.UserSession
+import com.example.ui.components.AppErrorBanner
 import com.example.ui.theme.*
+import com.example.util.ErrorFormatter
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -78,8 +80,9 @@ fun ManifestScreen(
                     }
                 } else {
                     val err = res.exceptionOrNull()?.message ?: "Import failed"
-                    errorMessage = err
-                    Toast.makeText(context, "Manifest import error: $err", Toast.LENGTH_LONG).show()
+                    val friendly = ErrorFormatter.format(err, defaultTitle = "Manifest Import Failed")
+                    errorMessage = friendly.message
+                    Toast.makeText(context, friendly.message, Toast.LENGTH_LONG).show()
                 }
             } finally {
                 isProcessing = false
@@ -175,21 +178,12 @@ fun ManifestScreen(
             // Error banner if any
             errorMessage?.let { err ->
                 item {
-                    Surface(
-                        color = DexError.copy(alpha = 0.15f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, DexError),
+                    AppErrorBanner(
+                        rawErrorMessage = err,
+                        defaultTitle = "Manifest Import Issue",
+                        onDismiss = { errorMessage = null },
                         modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = DexError)
-                            Spacer(Modifier.width(8.dp))
-                            Text(err, color = DexError, style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
+                    )
                 }
             }
 

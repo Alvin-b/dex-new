@@ -11,16 +11,19 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -28,15 +31,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.DexRepository
 import com.example.domain.CargoPackage
 import com.example.domain.CargoPackageLine
+import com.example.domain.PackageDetails
+import com.example.domain.toPackageDetails
 import com.example.domain.PackageStatusHelper
+import com.example.domain.PaymentAllocation
+import com.example.domain.PaymentNotification
 import com.example.domain.UserRole
 import com.example.domain.UserSession
 import com.example.ui.theme.*
+import com.example.util.ErrorFormatter
 import kotlinx.coroutines.launch
 
 /**
@@ -55,6 +64,19 @@ data class PackageDisplayGroup(
     val packagesInGroup: List<CargoPackage>
 )
 
+fun PackageDisplayGroup.toPackageDetails(): PackageDetails {
+    val base = leadPackage.toPackageDetails(childLines)
+    return base.copy(
+        pcs = if (isSeaGroup) totalPieces else base.pcs,
+        weight = if (isSeaGroup) totalWeight else base.weight,
+        volumeCbm = if (isSeaGroup) totalCbm else base.volumeCbm,
+        totalPriceKes = if (isSeaGroup) totalCost else base.totalPriceKes,
+        status = if (isPaid) PackageStatusHelper.STATUS_PAID else PackageStatusHelper.STATUS_UNPAID,
+        billingTotalCbm = if (isSeaGroup && totalCbm > 0) totalCbm else base.billingTotalCbm,
+        manifestLines = childLines
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PackagesScreen(
@@ -70,10 +92,21 @@ fun PackagesScreen(
     var isLoading by remember { mutableStateOf(false) }
 
     // Dialog states
+    var detailsDialogGroup by remember { mutableStateOf<PackageDisplayGroup?>(null) }
     var releaseDialogGroup by remember { mutableStateOf<PackageDisplayGroup?>(null) }
+    var updateStatusDialogGroup by remember { mutableStateOf<PackageDisplayGroup?>(null) }
+    var isReleasingPackage by remember { mutableStateOf(false) }
     var reminderDialogPackage by remember { mutableStateOf<CargoPackage?>(null) }
     var mpesaDialogPackage by remember { mutableStateOf<CargoPackage?>(null) }
+    var packageToDelete by remember { mutableStateOf<CargoPackage?>(null) }
+    var isDeletingPackage by remember { mutableStateOf(false) }
+
     val isOfflineMode by repository.isOfflineMode.collectAsState()
+    val realtimePackages by repository.packagesFlow.collectAsStateWithLifecycle()
+
+    LaunchedEffect(realtimePackages) {
+        packages = realtimePackages
+    }
 
     fun loadData() {
         scope.launch {
@@ -451,16 +484,20 @@ fun PackagesScreen(
                     if (group.isSeaGroup) {
                         SeaCargoGroupCard(
                             group = group,
+                            onDetails = { detailsDialogGroup = group },
+                            onCopyReminder = { reminderDialogPackage = group.leadPackage },
                             onRelease = { releaseDialogGroup = group },
-                            onPayMpesa = { mpesaDialogPackage = group.leadPackage },
-                            onCopyReminder = { reminderDialogPackage = group.leadPackage }
+                            onUpdate = { updateStatusDialogGroup = group },
+                            onDelete = { packageToDelete = group.leadPackage }
                         )
                     } else {
                         AirPackageCard(
                             pkg = group.leadPackage,
+                            onDetails = { detailsDialogGroup = group },
+                            onCopyReminder = { reminderDialogPackage = group.leadPackage },
                             onRelease = { releaseDialogGroup = group },
-                            onPayMpesa = { mpesaDialogPackage = group.leadPackage },
-                            onCopyReminder = { reminderDialogPackage = group.leadPackage }
+                            onUpdate = { updateStatusDialogGroup = group },
+                            onDelete = { packageToDelete = group.leadPackage }
                         )
                     }
                 }
@@ -468,55 +505,127 @@ fun PackagesScreen(
         }
     }
 
-    // Release / Clear Cargo Dialog
+    // Release / Mark Paid Cargo Dialog
     releaseDialogGroup?.let { group ->
         ReleaseCargoDialog(
             group = group,
-            onDismiss = { releaseDialogGroup = null },
-            onConfirmRelease = { collectorName, collectorPhone, paymentRef, paymentMethod ->
+            repository = repository,
+            isSubmitting = isReleasingPackage,
+            onDismiss = { if (!isReleasingPackage) releaseDialogGroup = null },
+            onConfirmRelease = { clientName, paymentMethod, paymentRef, note, selectedNotificationId, amountToPay ->
                 scope.launch {
-                    val now = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
-                    // Optimistically mark packages as paid/cleared
-                    val groupIds = group.packagesInGroup.map { it.id }.toSet()
-                    packages = packages.map {
-                        if (it.id in groupIds) {
-                            it.copy(
-                                status = "cleared",
-                                paid_at = now,
-                                cleared_at = now,
-                                collected_at = now,
-                                payment_ref = paymentRef,
-                                payment_method = paymentMethod
+                    isReleasingPackage = true
+                    val result = if (!selectedNotificationId.isNullOrBlank()) {
+                        val linkRes = repository.linkPayment(
+                            notificationId = selectedNotificationId,
+                            allocations = group.packagesInGroup.map { PaymentAllocation(package_id = it.id) }
+                        )
+                        if (linkRes.isSuccess) {
+                            repository.updatePackageStatus(
+                                packageId = group.leadPackage.id,
+                                newStatus = "paid",
+                                paymentRef = paymentRef.ifBlank { "LINKED-$selectedNotificationId" },
+                                paymentMethod = paymentMethod.lowercase(),
+                                collectorName = clientName,
+                                cost = amountToPay
                             )
-                        } else it
+                        }
+                        linkRes
+                    } else {
+                        repository.markPackagePaid(
+                            packageId = group.leadPackage.id,
+                            paymentMethod = paymentMethod.lowercase(),
+                            paymentReference = paymentRef.ifBlank { "MANUAL-${System.currentTimeMillis()}" },
+                            note = note,
+                            childPackageIds = group.packagesInGroup.drop(1).map { it.id },
+                            amount = amountToPay
+                        )
                     }
+                    isReleasingPackage = false
 
-                    var allSuccess = true
+                    // Do NOT mark a package paid before the backend confirms success
+                    if (result.isSuccess) {
+                        val now = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
+                        val groupIds = group.packagesInGroup.map { it.id }.toSet()
+                        packages = packages.map {
+                            if (it.id in groupIds) {
+                                it.copy(
+                                    status = "paid",
+                                    paid_at = now,
+                                    cleared_at = now,
+                                    collected_at = now,
+                                    consignee = if (it.id == group.leadPackage.id && clientName.isNotBlank()) clientName else it.consignee,
+                                    cost = if (it.id == group.leadPackage.id) amountToPay else it.cost,
+                                    payment_ref = paymentRef,
+                                    payment_method = paymentMethod
+                                )
+                            } else it
+                        }
+
+                        Toast.makeText(
+                            context,
+                            "Cargo Released: ${group.leadPackage.trackingNumber} marked Paid (KES ${"%,.0f".format(amountToPay)})",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        loadData()
+                        releaseDialogGroup = null
+                    } else {
+                        val err = result.exceptionOrNull()?.message ?: "Error during cargo release"
+                        val friendly = ErrorFormatter.formatMessage(err, "Failed to release package")
+                        Toast.makeText(context, friendly, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        )
+    }
+
+    // Quick Update Cargo Status Dialog
+    updateStatusDialogGroup?.let { group ->
+        UpdateCargoStatusDialog(
+            group = group,
+            onDismiss = { updateStatusDialogGroup = null },
+            onConfirmUpdate = { newStatus, paymentRef, paymentMethod ->
+                scope.launch {
+                    var anyFailure = false
                     for (pkg in group.packagesInGroup) {
                         val res = repository.updatePackageStatus(
                             packageId = pkg.id,
-                            newStatus = "cleared",
+                            newStatus = newStatus,
                             paymentRef = paymentRef,
-                            paymentMethod = paymentMethod,
-                            collectorName = collectorName,
-                            collectorPhone = collectorPhone
+                            paymentMethod = paymentMethod
                         )
-                        if (!res.isSuccess) allSuccess = false
+                        if (!res.isSuccess) anyFailure = true
                     }
-
-                    if (allSuccess) {
-                        Toast.makeText(
-                            context,
-                            "Released & Cleared: KES ${"%,.0f".format(group.totalCost)} accounted to Paid Revenue!",
-                            Toast.LENGTH_LONG
-                        ).show()
+                    if (!anyFailure) {
+                        Toast.makeText(context, "Status updated to ${PackageStatusHelper.toDisplayStatus(newStatus)}", Toast.LENGTH_SHORT).show()
                     } else {
-                        Toast.makeText(context, "Cargo status updated with offline synchronization.", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Status updated with local synchronization.", Toast.LENGTH_SHORT).show()
                     }
-
                     loadData()
-                    releaseDialogGroup = null
+                    updateStatusDialogGroup = null
                 }
+            }
+        )
+    }
+
+    // Package Details Modal Bottom Sheet
+    detailsDialogGroup?.let { group ->
+        PackageDetailsSheet(
+            packageId = group.leadPackage.id,
+            initialPackage = group.leadPackage,
+            initialGroup = group,
+            session = session,
+            repository = repository,
+            onDismiss = { detailsDialogGroup = null },
+            onRelease = if (!group.isPaid) {
+                {
+                    releaseDialogGroup = group
+                    detailsDialogGroup = null
+                }
+            } else null,
+            onUpdateStatus = {
+                updateStatusDialogGroup = group
+                detailsDialogGroup = null
             }
         )
     }
@@ -546,6 +655,61 @@ fun PackagesScreen(
             }
         )
     }
+
+    // Delete Package Confirmation Dialog
+    packageToDelete?.let { pkg ->
+        AlertDialog(
+            onDismissRequest = { if (!isDeletingPackage) packageToDelete = null },
+            containerColor = DexNavyCard,
+            title = {
+                Text(
+                    text = "Delete Cargo Package",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = Color.White
+                )
+            },
+            text = {
+                Text(
+                    text = "Are you sure you want to delete package ${pkg.trackingNumber} (${pkg.consignee}) from the database? It will be deleted from the backend and updated across all devices in real time.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = DexTextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            isDeletingPackage = true
+                            val res = repository.deleteCargoPackage(pkg.id)
+                            isDeletingPackage = false
+                            packageToDelete = null
+                            if (res.isSuccess) {
+                                Toast.makeText(context, "Package ${pkg.trackingNumber} deleted successfully", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Error deleting package: ${res.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = DexError),
+                    enabled = !isDeletingPackage
+                ) {
+                    if (isDeletingPackage) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(16.dp))
+                    } else {
+                        Text("Delete")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { packageToDelete = null },
+                    enabled = !isDeletingPackage
+                ) {
+                    Text("Cancel", color = DexTextSecondary)
+                }
+            }
+        )
+    }
 }
 
 /**
@@ -559,9 +723,11 @@ fun PackagesScreen(
 @Composable
 fun AirPackageCard(
     pkg: CargoPackage,
+    onDetails: () -> Unit,
+    onCopyReminder: () -> Unit,
     onRelease: () -> Unit,
-    onPayMpesa: () -> Unit,
-    onCopyReminder: () -> Unit
+    onUpdate: () -> Unit,
+    onDelete: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isPaid = pkg.isPaid
@@ -594,8 +760,26 @@ fun AirPackageCard(
                     )
                 }
 
-                // Strictly two statuses: Unpaid or Paid
-                UnifiedStatusBadge(isPaid = isPaid)
+                // Strictly two statuses: Unpaid or Paid + optional delete
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    UnifiedStatusBadge(isPaid = isPaid)
+                    if (onDelete != null) {
+                        Spacer(Modifier.width(4.dp))
+                        IconButton(
+                            onClick = onDelete,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("delete_pkg_btn_${pkg.id}")
+                        ) {
+                            Icon(
+                                Icons.Default.DeleteOutline,
+                                contentDescription = "Delete package",
+                                tint = DexTextMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
             }
 
             Spacer(Modifier.height(8.dp))
@@ -711,65 +895,79 @@ fun AirPackageCard(
 
             Spacer(Modifier.height(12.dp))
 
-            // Row UI: Operational button "Release / Clear" (replaces Track button), M-Pesa, Reminder
+            // Actions: [Details] [Copy reminder] [Release] [Update]
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                if (!isPaid) {
-                    Button(
-                        onClick = onRelease,
-                        modifier = Modifier.weight(1.2f),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = DexOrange,
-                            contentColor = DexNavyBackground
-                        ),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Release / Clear", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
-                    }
-                } else {
-                    OutlinedButton(
-                        onClick = onRelease,
-                        modifier = Modifier.weight(1.2f),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = DexSuccess),
-                        border = BorderStroke(1.dp, DexSuccess.copy(alpha = 0.6f)),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Cleared / Paid", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
-                    }
-                }
-
+                // [Details]
                 OutlinedButton(
-                    onClick = onPayMpesa,
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DexSuccess),
-                    border = BorderStroke(1.dp, DexSuccess.copy(alpha = 0.5f)),
+                    onClick = onDetails,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("details_button_${pkg.id}"),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DexOrange),
+                    border = BorderStroke(1.dp, DexOrange.copy(alpha = 0.6f)),
                     shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                 ) {
-                    Icon(Icons.Default.Payments, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("M-Pesa", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
+                    Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("Details", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
                 }
 
+                // [Copy reminder]
                 OutlinedButton(
                     onClick = onCopyReminder,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1.1f)
+                        .testTag("copy_reminder_button_${pkg.id}"),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = DexCyan),
                     border = BorderStroke(1.dp, DexCyan.copy(alpha = 0.5f)),
                     shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                 ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Reminder", style = MaterialTheme.typography.labelMedium)
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("Copy reminder", style = MaterialTheme.typography.labelSmall)
+                }
+
+                // [Release] (ONLY on unpaid packages!)
+                if (!isPaid) {
+                    Button(
+                        onClick = onRelease,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("release_button_${pkg.id}"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DexSuccess,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("Release", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                    }
+                }
+
+                // [Update]
+                OutlinedButton(
+                    onClick = onUpdate,
+                    modifier = Modifier
+                        .weight(0.9f)
+                        .testTag("update_button_${pkg.id}"),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = if (isPaid) DexSuccess else DexOrange
+                    ),
+                    border = BorderStroke(1.dp, (if (isPaid) DexSuccess else DexOrange).copy(alpha = 0.6f)),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("Update", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
                 }
             }
         }
@@ -783,9 +981,11 @@ fun AirPackageCard(
 @Composable
 fun SeaCargoGroupCard(
     group: PackageDisplayGroup,
+    onDetails: () -> Unit,
+    onCopyReminder: () -> Unit,
     onRelease: () -> Unit,
-    onPayMpesa: () -> Unit,
-    onCopyReminder: () -> Unit
+    onUpdate: () -> Unit,
+    onDelete: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lead = group.leadPackage
@@ -823,7 +1023,25 @@ fun SeaCargoGroupCard(
                     }
                 }
 
-                UnifiedStatusBadge(isPaid = group.isPaid)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    UnifiedStatusBadge(isPaid = group.isPaid)
+                    if (onDelete != null) {
+                        Spacer(Modifier.width(4.dp))
+                        IconButton(
+                            onClick = onDelete,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("delete_sea_group_${group.groupKey}")
+                        ) {
+                            Icon(
+                                Icons.Default.DeleteOutline,
+                                contentDescription = "Delete package",
+                                tint = DexTextMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
             }
 
             Spacer(Modifier.height(10.dp))
@@ -974,65 +1192,79 @@ fun SeaCargoGroupCard(
 
             Spacer(Modifier.height(12.dp))
 
-            // Action buttons
+            // Actions: [Details] [Copy reminder] [Release] [Update]
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                if (!group.isPaid) {
-                    Button(
-                        onClick = onRelease,
-                        modifier = Modifier.weight(1.2f),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = DexOrange,
-                            contentColor = DexNavyBackground
-                        ),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Release / Clear", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
-                    }
-                } else {
-                    OutlinedButton(
-                        onClick = onRelease,
-                        modifier = Modifier.weight(1.2f),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = DexSuccess),
-                        border = BorderStroke(1.dp, DexSuccess.copy(alpha = 0.6f)),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Cleared / Paid", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
-                    }
-                }
-
+                // [Details]
                 OutlinedButton(
-                    onClick = onPayMpesa,
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DexSuccess),
-                    border = BorderStroke(1.dp, DexSuccess.copy(alpha = 0.5f)),
+                    onClick = onDetails,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("details_button_${group.groupKey}"),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DexOrange),
+                    border = BorderStroke(1.dp, DexOrange.copy(alpha = 0.6f)),
                     shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                 ) {
-                    Icon(Icons.Default.Payments, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("M-Pesa", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
+                    Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("Details", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
                 }
 
+                // [Copy reminder]
                 OutlinedButton(
                     onClick = onCopyReminder,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1.1f)
+                        .testTag("copy_reminder_button_${group.groupKey}"),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = DexCyan),
                     border = BorderStroke(1.dp, DexCyan.copy(alpha = 0.5f)),
                     shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                 ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Reminder", style = MaterialTheme.typography.labelMedium)
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("Copy reminder", style = MaterialTheme.typography.labelSmall)
+                }
+
+                // [Release] (ONLY on unpaid parent packages!)
+                if (!group.isPaid) {
+                    Button(
+                        onClick = onRelease,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("release_button_${group.groupKey}"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DexSuccess,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("Release", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                    }
+                }
+
+                // [Update]
+                OutlinedButton(
+                    onClick = onUpdate,
+                    modifier = Modifier
+                        .weight(0.9f)
+                        .testTag("update_button_${group.groupKey}"),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = if (group.isPaid) DexSuccess else DexOrange
+                    ),
+                    border = BorderStroke(1.dp, (if (group.isPaid) DexSuccess else DexOrange).copy(alpha = 0.6f)),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("Update", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
                 }
             }
         }
@@ -1085,24 +1317,61 @@ fun UnifiedStatusBadge(isPaid: Boolean) {
 
 /**
  * Operational Release / Clear Cargo Dialog.
- * Allows entering collector details and payment confirmation.
+ * Fulfills requirements:
+ * - Client name
+ * - Parent tracking number
+ * - Number of child cargo lines for grouped Sea Cargo
+ * - Package/category type
+ * - Total amount due
+ * - Currency, normally KES
+ * - Payment method selector: Cash, M-Pesa, Bank transfer, Other
+ * - Payment reference field (e.g., receipt or transaction ID)
+ * - Optional payment note
+ * - Optional "Attach payment evidence" action
+ * - Confirm payment and release button
+ * - Does NOT mark a package paid before backend confirms success
  */
 @Composable
 fun ReleaseCargoDialog(
     group: PackageDisplayGroup,
+    repository: DexRepository,
+    isSubmitting: Boolean = false,
     onDismiss: () -> Unit,
-    onConfirmRelease: (collectorName: String, collectorPhone: String, paymentRef: String, paymentMethod: String) -> Unit
+    onConfirmRelease: (
+        clientName: String,
+        paymentMethod: String,
+        paymentRef: String,
+        note: String?,
+        selectedNotificationId: String?,
+        amountToPay: Double
+    ) -> Unit
 ) {
     val lead = group.leadPackage
-    var collectorName by remember { mutableStateOf(lead.consignee) }
-    var collectorPhone by remember { mutableStateOf(lead.phone ?: "") }
+    var clientName by remember { mutableStateOf(lead.consignee) }
     var paymentRef by remember { mutableStateOf(lead.payment_ref ?: "") }
-    var paymentMethod by remember { mutableStateOf(lead.payment_method ?: "M-Pesa") }
+    var paymentMethod by remember { mutableStateOf("M-Pesa") }
+    var note by remember { mutableStateOf("") }
+    var amountToPayText by remember {
+        mutableStateOf(if (group.totalCost > 0) "%.0f".format(group.totalCost) else "0")
+    }
 
-    val paymentMethods = listOf("M-Pesa", "Cash", "Bank Transfer", "Cheque")
+    val paymentMethods = listOf("Cash", "M-Pesa", "Bank transfer", "Other")
+
+    var unlinkedNotifications by remember { mutableStateOf<List<PaymentNotification>>(emptyList()) }
+    var selectedNotificationId by remember { mutableStateOf<String?>(null) }
+    var showEvidenceSelector by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        try {
+            unlinkedNotifications = repository.getPaymentNotifications().filter { it.status != "LINKED" }
+        } catch (_: Throwable) {}
+    }
+
+    val parsedAmount = amountToPayText.toDoubleOrNull() ?: group.totalCost
+    val isAmountChanged = Math.abs(parsedAmount - group.totalCost) > 0.01
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
         title = {
             Column {
                 Text(
@@ -1111,44 +1380,145 @@ fun ReleaseCargoDialog(
                     color = DexOrange
                 )
                 Text(
-                    text = if (group.isSeaGroup) "${group.childLines.size} cargo lines • ${lead.consignee}" else lead.trackingNumber,
-                    style = MaterialTheme.typography.bodySmall,
+                    text = "Tracking: ${lead.trackingNumber}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                     color = DexTextSecondary
                 )
             }
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Total amount due card
+                // Summary Card (Client, Tracking, Child lines, Type, Amount due, Currency)
                 Surface(
                     color = DexNavyCard,
                     shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(1.dp, DexNavyBorder),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column {
-                            Text("Total Amount Due", style = MaterialTheme.typography.labelSmall, color = DexTextMuted)
-                            Text("KES ${"%,.0f".format(group.totalCost)}", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = DexSuccess)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("System Rate Amount", style = MaterialTheme.typography.labelSmall, color = DexTextMuted)
+                                Text(
+                                    text = "KES ${"%,.0f".format(group.totalCost)}",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (isAmountChanged) DexTextMuted else DexSuccess
+                                )
+                            }
+                            UnifiedStatusBadge(isPaid = group.isPaid)
                         }
-                        UnifiedStatusBadge(isPaid = group.isPaid)
+
+                        Divider(color = DexNavyBorder.copy(alpha = 0.5f))
+
+                        Text(
+                            text = "Client: ${lead.consignee.ifBlank { "Unassigned" }}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = DexTextPrimary
+                        )
+                        Text(
+                            text = "Mode: " + if (group.isSeaGroup) "Sea Cargo (Consolidated)" else (lead.mode.ifBlank { "Air Cargo" }),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = DexCyan
+                        )
+                        if (group.isSeaGroup) {
+                            Text(
+                                text = "Consolidated Lines: ${group.childLines.size} cargo lines (${group.packagesInGroup.size} package items)",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                color = DexOrangeLight
+                            )
+                        }
                     }
                 }
 
-                // Collector Name
+                // Editable Total Amount to be Paid
+                Surface(
+                    color = DexNavyInput,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, if (isAmountChanged) DexOrange else DexNavyBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Total Amount to be Paid",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = DexTextPrimary
+                            )
+                            if (isAmountChanged) {
+                                Surface(
+                                    color = DexOrange.copy(alpha = 0.2f),
+                                    shape = RoundedCornerShape(4.dp)
+                                ) {
+                                    Text(
+                                        text = "EDITED",
+                                        color = DexOrange,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = amountToPayText,
+                            onValueChange = { amountToPayText = it },
+                            label = { Text("Amount to be Paid (KES) *", color = DexOrange) },
+                            prefix = { Text("KES ", color = DexSuccess, fontWeight = FontWeight.Bold) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = DexOrange,
+                                unfocusedBorderColor = if (isAmountChanged) DexOrange else DexNavyBorder,
+                                focusedTextColor = DexSuccess,
+                                unfocusedTextColor = DexSuccess,
+                                focusedContainerColor = DexNavySurface,
+                                unfocusedContainerColor = DexNavySurface
+                            ),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("release_edit_amount_input")
+                        )
+
+                        Text(
+                            text = if (isAmountChanged) {
+                                "Adjusted from KES ${"%,.0f".format(group.totalCost)}. This updated amount will be used in calculations across the whole system."
+                            } else {
+                                "You can edit this amount for negotiated discounts or warehouse fee adjustments."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isAmountChanged) DexOrangeLight else DexTextMuted
+                        )
+                    }
+                }
+
+                // Client / Collector Name
                 OutlinedTextField(
-                    value = collectorName,
-                    onValueChange = { collectorName = it },
-                    label = { Text("Collector / Client Name", color = DexTextSecondary) },
+                    value = clientName,
+                    onValueChange = { clientName = it },
+                    label = { Text("Client / Collector Name", color = DexTextSecondary) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = DexOrange,
@@ -1159,22 +1529,7 @@ fun ReleaseCargoDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // Collector Phone
-                OutlinedTextField(
-                    value = collectorPhone,
-                    onValueChange = { collectorPhone = it },
-                    label = { Text("Collector Phone Number", color = DexTextSecondary) },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = DexOrange,
-                        unfocusedBorderColor = DexNavyBorder,
-                        focusedTextColor = DexTextPrimary,
-                        unfocusedTextColor = DexTextPrimary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                // Payment Method
+                // Payment Method Selector: Cash, M-Pesa, Bank transfer, Other
                 Text("Payment Method", style = MaterialTheme.typography.labelSmall, color = DexTextMuted)
                 Row(
                     modifier = Modifier
@@ -1184,7 +1539,7 @@ fun ReleaseCargoDialog(
                 ) {
                     paymentMethods.forEach { method ->
                         FilterChip(
-                            selected = paymentMethod == method,
+                            selected = paymentMethod.equals(method, ignoreCase = true),
                             onClick = { paymentMethod = method },
                             label = { Text(method, style = MaterialTheme.typography.labelSmall) },
                             colors = FilterChipDefaults.filterChipColors(
@@ -1197,12 +1552,246 @@ fun ReleaseCargoDialog(
                     }
                 }
 
-                // Payment Reference / M-Pesa Code / Receipt
+                // Payment Reference Field
                 OutlinedTextField(
                     value = paymentRef,
                     onValueChange = { paymentRef = it },
-                    label = { Text("Payment Ref / Receipt # (e.g. QKH71290)", color = DexTextSecondary) },
-                    placeholder = { Text("e.g. M-Pesa transaction code", color = DexTextMuted) },
+                    label = { Text("Payment Reference (e.g. Receipt / M-Pesa / Ref)", color = DexTextSecondary) },
+                    placeholder = { Text("e.g. QKH71290 or REC-1029", color = DexTextMuted) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = DexOrange,
+                        unfocusedBorderColor = DexNavyBorder,
+                        focusedTextColor = DexTextPrimary,
+                        unfocusedTextColor = DexTextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                // Optional Payment Note
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it },
+                    label = { Text("Payment Note (optional)", color = DexTextSecondary) },
+                    placeholder = { Text("e.g. Paid in cash at warehouse counter", color = DexTextMuted) },
+                    singleLine = false,
+                    maxLines = 2,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = DexOrange,
+                        unfocusedBorderColor = DexNavyBorder,
+                        focusedTextColor = DexTextPrimary,
+                        unfocusedTextColor = DexTextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                // Optional Attach Payment Evidence action
+                Surface(
+                    color = DexNavyCard,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, DexNavyBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showEvidenceSelector = !showEvidenceSelector },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.AttachFile, contentDescription = null, tint = DexCyan, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = if (selectedNotificationId != null) "Payment Evidence Linked" else "Attach Payment Evidence (Optional)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selectedNotificationId != null) DexSuccess else DexTextPrimary
+                                )
+                            }
+                            Icon(
+                                if (showEvidenceSelector) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = DexTextMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        if (selectedNotificationId != null) {
+                            Spacer(Modifier.height(4.dp))
+                            val linked = unlinkedNotifications.find { it.id == selectedNotificationId }
+                            Text(
+                                text = "Selected: ${linked?.sender_phone ?: linked?.notification_number ?: "Evidence"} (KES ${linked?.amount ?: 0.0})",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = DexSuccess
+                            )
+                        }
+
+                        if (showEvidenceSelector) {
+                            Spacer(Modifier.height(8.dp))
+                            if (unlinkedNotifications.isEmpty()) {
+                                Text(
+                                    text = "No unlinked payment notifications found. Enter manual payment reference above.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = DexTextMuted
+                                )
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(
+                                        onClick = { selectedNotificationId = null; showEvidenceSelector = false },
+                                        contentPadding = PaddingValues(0.dp)
+                                    ) {
+                                        Text("None (Direct Manual Payment)", style = MaterialTheme.typography.labelSmall, color = DexOrange)
+                                    }
+                                    unlinkedNotifications.take(5).forEach { notif ->
+                                        Surface(
+                                            color = if (selectedNotificationId == notif.id) DexOrange.copy(alpha = 0.2f) else DexNavySurface,
+                                            shape = RoundedCornerShape(6.dp),
+                                            border = BorderStroke(1.dp, if (selectedNotificationId == notif.id) DexOrange else DexNavyBorder),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    selectedNotificationId = notif.id
+                                                    if (!notif.mpesa_receipt.isNullOrBlank()) {
+                                                        paymentRef = notif.mpesa_receipt
+                                                    }
+                                                    showEvidenceSelector = false
+                                                }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(8.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = notif.sender_phone ?: notif.notification_number ?: "Unspecified Sender",
+                                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                                        color = DexTextPrimary
+                                                    )
+                                                    Text(
+                                                        text = "Ref: ${notif.mpesa_receipt ?: notif.notification_number ?: notif.id.take(8)}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = DexTextSecondary
+                                                    )
+                                                }
+                                                Text(
+                                                    text = "KES ${notif.amount ?: 0.0}",
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                    color = DexSuccess
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            val finalAmount = amountToPayText.toDoubleOrNull() ?: group.totalCost
+            Button(
+                onClick = {
+                    onConfirmRelease(clientName, paymentMethod, paymentRef, note.ifBlank { null }, selectedNotificationId, finalAmount)
+                },
+                enabled = !isSubmitting,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = DexSuccess,
+                    contentColor = Color.White
+                ),
+                modifier = Modifier.testTag("confirm_release_button")
+            ) {
+                if (isSubmitting) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Releasing...")
+                } else {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Confirm & Release (KES ${"%,.0f".format(finalAmount)})")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !isSubmitting
+            ) {
+                Text("Cancel", color = DexTextSecondary)
+            }
+        },
+        containerColor = DexNavySurface
+    )
+}
+
+/**
+ * Quick Update Cargo Status Dialog.
+ */
+@Composable
+fun UpdateCargoStatusDialog(
+    group: PackageDisplayGroup,
+    onDismiss: () -> Unit,
+    onConfirmUpdate: (newStatus: String, paymentRef: String?, paymentMethod: String?) -> Unit
+) {
+    val lead = group.leadPackage
+    var selectedStatus by remember { mutableStateOf(if (group.isPaid) PackageStatusHelper.STATUS_PAID else PackageStatusHelper.STATUS_UNPAID) }
+    var paymentRef by remember { mutableStateOf(lead.payment_ref ?: "") }
+    var paymentMethod by remember { mutableStateOf(lead.payment_method ?: "M-Pesa") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("Update Cargo Status", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = DexOrange)
+                Text(lead.trackingNumber, style = MaterialTheme.typography.bodySmall, color = DexTextSecondary)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Status", style = MaterialTheme.typography.labelSmall, color = DexTextMuted)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(PackageStatusHelper.STATUS_UNPAID, PackageStatusHelper.STATUS_PAID).forEach { st ->
+                        FilterChip(
+                            selected = selectedStatus == st,
+                            onClick = { selectedStatus = st },
+                            label = { Text(st, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = if (st == PackageStatusHelper.STATUS_PAID) DexSuccess else DexWarning,
+                                selectedLabelColor = Color.White,
+                                containerColor = DexNavyCard,
+                                labelColor = DexTextSecondary
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = paymentRef,
+                    onValueChange = { paymentRef = it },
+                    label = { Text("Payment Ref / Receipt #", color = DexTextSecondary) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = DexOrange,
+                        unfocusedBorderColor = DexNavyBorder,
+                        focusedTextColor = DexTextPrimary,
+                        unfocusedTextColor = DexTextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = paymentMethod,
+                    onValueChange = { paymentMethod = it },
+                    label = { Text("Payment Method", color = DexTextSecondary) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = DexOrange,
@@ -1217,16 +1806,12 @@ fun ReleaseCargoDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onConfirmRelease(collectorName, collectorPhone, paymentRef, paymentMethod)
+                    val backendStatus = PackageStatusHelper.toBackendStatus(selectedStatus)
+                    onConfirmUpdate(backendStatus, paymentRef.ifBlank { null }, paymentMethod.ifBlank { null })
                 },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = DexSuccess,
-                    contentColor = Color.White
-                )
+                colors = ButtonDefaults.buttonColors(containerColor = DexOrange, contentColor = DexNavyBackground)
             ) {
-                Icon(Icons.Default.CheckCircle, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text("Confirm Release & Mark Paid")
+                Text("Save Changes", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
@@ -1323,15 +1908,17 @@ Milimani Road, Nairobi, Kenya
 @Composable
 fun PackageCard(
     pkg: CargoPackage,
+    onDetails: () -> Unit = {},
     onCopyReminder: () -> Unit = {},
-    onUpdate: () -> Unit = {},
-    onPayMpesa: () -> Unit = {}
+    onRelease: () -> Unit = {},
+    onUpdate: () -> Unit = {}
 ) {
     AirPackageCard(
         pkg = pkg,
-        onRelease = onUpdate,
-        onPayMpesa = onPayMpesa,
-        onCopyReminder = onCopyReminder
+        onDetails = onDetails,
+        onCopyReminder = onCopyReminder,
+        onRelease = onRelease,
+        onUpdate = onUpdate
     )
 }
 

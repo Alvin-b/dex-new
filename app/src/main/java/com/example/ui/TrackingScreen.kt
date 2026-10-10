@@ -36,7 +36,9 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.data.DexRepository
 import com.example.data.InboundWatchPackage
 import com.example.domain.TrackingResponse
+import com.example.ui.components.AppErrorBanner
 import com.example.ui.theme.*
+import com.example.util.ErrorFormatter
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -49,6 +51,7 @@ fun TrackingScreen(
     val scope = rememberCoroutineScope()
     var trackingNumber by remember { mutableStateOf(initialTrackingNumber) }
     var trackingResult by remember { mutableStateOf<TrackingResponse?>(null) }
+    var trackingError by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(false) }
 
     // In-app carrier telematics webview state
@@ -79,10 +82,14 @@ fun TrackingScreen(
         if (num.isBlank()) return
         scope.launch {
             isLoading = true
+            trackingError = null
             try {
                 trackingResult = repository.track(num.trim())
             } catch (e: Throwable) {
-                Toast.makeText(context, "Tracking failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                val err = e.message ?: "Tracking request failed"
+                val friendly = ErrorFormatter.format(err, defaultTitle = "Unable to Track Package")
+                trackingError = friendly.message
+                Toast.makeText(context, friendly.message, Toast.LENGTH_SHORT).show()
             } finally {
                 isLoading = false
             }
@@ -271,6 +278,19 @@ fun TrackingScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // Tracking Error Banner
+            trackingError?.let { err ->
+                item {
+                    AppErrorBanner(
+                        rawErrorMessage = err,
+                        defaultTitle = "Unable to Track Package",
+                        onDismiss = { trackingError = null },
+                        onRetry = { runTrack(trackingNumber) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
 

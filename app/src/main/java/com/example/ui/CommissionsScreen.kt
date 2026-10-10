@@ -9,6 +9,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -27,16 +28,21 @@ fun CommissionsScreen(
     repository: DexRepository
 ) {
     val scope = rememberCoroutineScope()
+    val realtimePackages by repository.packagesFlow.collectAsStateWithLifecycle()
     var commissions by remember { mutableStateOf<List<Commission>>(emptyList()) }
     var packages by remember { mutableStateOf<List<CargoPackage>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
+
+    LaunchedEffect(realtimePackages) {
+        packages = realtimePackages
+    }
 
     fun loadData() {
         scope.launch {
             isLoading = true
             try {
                 commissions = repository.getCommissions()
-                packages = repository.getPackages(forceOnline = false)
+                packages = repository.getPackages(forceOnline = true)
             } finally {
                 isLoading = false
             }

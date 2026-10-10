@@ -16,7 +16,7 @@ object PackageStatusHelper {
     }
 
     fun toBackendStatus(displayStatus: String): String {
-        return if (displayStatus.equals(STATUS_PAID, ignoreCase = true)) "cleared" else "unpaid"
+        return if (displayStatus.equals(STATUS_PAID, ignoreCase = true)) "paid" else "unpaid"
     }
 }
 
@@ -59,6 +59,7 @@ data class CargoPackage(
     @Json(name = "manifest_id") val manifest_id: String? = null,
     @Json(name = "manifest_name") val manifest_name: String? = null,
     @Json(name = "warehouse_receipt") val warehouse_receipt: String? = null,
+    @Json(name = "warehouse_receipt_number") val warehouse_receipt_number: String? = null,
     @Json(name = "unit_price_usd") val unit_price_usd: Double? = null,
     @Json(name = "total_price_rmb") val total_price_rmb: Double? = null,
     @Json(name = "total_price_usd") val total_price_usd: Double? = null,
@@ -68,13 +69,64 @@ data class CargoPackage(
     @Json(name = "billing_amount") val billing_amount: Double? = null,
     @Json(name = "billing_currency") val billing_currency: String? = null,
     @Json(name = "billing_rate") val billing_rate: Double? = null,
+    @Json(name = "billing_total_cbm") val billing_total_cbm: Double? = null,
     @Json(name = "item_description") val item_description: String? = null,
     @Json(name = "container_position") val container_position: String? = null,
+    @Json(name = "date_and_signature") val date_and_signature: String? = null,
     @Json(name = "manifest_data") val manifest_data: Map<String, Any?>? = null,
     @Json(name = "cargo_lines") val cargo_lines: List<ManifestCargoLine>? = null
 ) {
+    val effectiveWarehouseReceipt: String?
+        get() = warehouse_receipt ?: warehouse_receipt_number ?: (manifest_data?.get("warehouse_receipt_number") as? String)
+
+    val effectiveBillingFormula: String?
+        get() = billing_formula ?: (manifest_data?.get("billing_formula") as? String)
+
+    val effectiveBillingAmount: Double?
+        get() = billing_amount ?: (manifest_data?.get("billing_amount") as? Number)?.toDouble()
+
+    val effectiveBillingCurrency: String?
+        get() = billing_currency ?: (manifest_data?.get("billing_currency") as? String)
+
+    val effectiveBillingRate: Double?
+        get() = billing_rate ?: (manifest_data?.get("billing_rate") as? Number)?.toDouble()
+
+    val effectiveBillingTotalCbm: Double?
+        get() = billing_total_cbm ?: (manifest_data?.get("billing_total_cbm") as? Number)?.toDouble()
+
+    val effectiveContainerPosition: String?
+        get() = container_position ?: (manifest_data?.get("container_position") as? String)
+
+    val effectiveDateAndSignature: String?
+        get() = date_and_signature ?: (manifest_data?.get("date_and_signature") as? String)
+
+    val effectiveCargoLines: List<ManifestCargoLine>
+        get() {
+            if (!cargo_lines.isNullOrEmpty()) return cargo_lines
+            val linesRaw = manifest_data?.get("line_items") as? List<*>
+            if (!linesRaw.isNullOrEmpty()) {
+                return linesRaw.mapNotNull { item ->
+                    val map = item as? Map<*, *> ?: return@mapNotNull null
+                    ManifestCargoLine(
+                        warehouse_receipt = map["warehouse_receipt"] as? String ?: map["warehouse_receipt_number"] as? String,
+                        warehouseReceiptNumberField = map["warehouse_receipt_number"] as? String,
+                        receipt_number = map["receipt_number"] as? String,
+                        descriptionField = map["description"] as? String,
+                        item_description = map["item_description"] as? String,
+                        pcs = (map["pcs"] as? Number)?.toDouble(),
+                        weight = (map["weight"] as? Number)?.toDouble(),
+                        cbm = (map["cbm"] as? Number)?.toDouble() ?: (map["volume_cbm"] as? Number)?.toDouble(),
+                        volume_cbm = (map["volume_cbm"] as? Number)?.toDouble(),
+                        container_position = map["container_position"] as? String,
+                        source_values = (map["source_values"] as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value.toString() }
+                    )
+                }
+            }
+            return emptyList()
+        }
+
     val child_packages: List<ManifestCargoLine>?
-        get() = cargo_lines
+        get() = if (effectiveCargoLines.isNotEmpty()) effectiveCargoLines else null
 
     val trackingNumber: String
         get() = tracking_number.ifEmpty { id }
@@ -173,17 +225,56 @@ data class PaymentNotification(
     @Json(name = "result_desc") val result_desc: String? = null,
     @Json(name = "amount") val amount: Double? = null,
     @Json(name = "sender_phone") val sender_phone: String? = null,
+    @Json(name = "note") val note: String? = null,
+    @Json(name = "evidence_kind") val evidence_kind: String? = null,
+    @Json(name = "has_image") val has_image: Boolean? = null,
     @Json(name = "linked_package_ids") val linked_package_ids: List<String>? = null,
     @Json(name = "linked_packages") val linked_packages: List<String>? = null
+) {
+    val displayHasImage: Boolean
+        get() = has_image == true || !image_url.isNullOrBlank()
+}
+
+@JsonClass(generateAdapter = true)
+data class PaymentEvidenceDto(
+    @Json(name = "id") val id: String? = null,
+    @Json(name = "notification_number") val notification_number: String? = null,
+    @Json(name = "has_image") val has_image: Boolean = false,
+    @Json(name = "has_text") val has_text: Boolean = false,
+    @Json(name = "evidence_url") val evidence_url: String? = null,
+    @Json(name = "note") val note: String? = null,
+    @Json(name = "evidence_kind") val evidence_kind: String? = null,
+    @Json(name = "text_content") val text_content: String? = null,
+    @Json(name = "status") val status: String? = null
 )
 
 @JsonClass(generateAdapter = true)
-data class PaymentEvidenceResponse(
+data class PaymentEvidenceEnvelope(
+    @Json(name = "ok") val ok: Boolean = false,
+    @Json(name = "notification") val notification: PaymentEvidenceDto? = null,
+    @Json(name = "evidence") val evidence: PaymentEvidenceDto? = null,
     @Json(name = "id") val id: String? = null,
     @Json(name = "evidence_url") val evidence_url: String? = null,
     @Json(name = "text_content") val text_content: String? = null,
     @Json(name = "status") val status: String? = null
-)
+) {
+    val resolvedUrl: String?
+        get() = evidence?.evidence_url ?: notification?.evidence_url ?: evidence_url
+
+    val hasImage: Boolean
+        get() = evidence?.has_image == true || notification?.has_image == true || !resolvedUrl.isNullOrBlank()
+
+    val resolvedNote: String?
+        get() = evidence?.note ?: notification?.note
+
+    val resolvedTextContent: String?
+        get() = evidence?.text_content ?: notification?.text_content ?: text_content
+
+    val resolvedKind: String?
+        get() = evidence?.evidence_kind ?: notification?.evidence_kind
+}
+
+typealias PaymentEvidenceResponse = PaymentEvidenceEnvelope
 
 @JsonClass(generateAdapter = true)
 data class PaymentAllocation(
@@ -195,6 +286,14 @@ data class PaymentAllocation(
 data class LinkPaymentRequest(
     @Json(name = "payment_notification_id") val payment_notification_id: String,
     @Json(name = "allocations") val allocations: List<PaymentAllocation>
+)
+
+@JsonClass(generateAdapter = true)
+data class MarkPaidRequest(
+    @Json(name = "payment_method") val payment_method: String = "cash",
+    @Json(name = "payment_reference") val payment_reference: String? = null,
+    @Json(name = "note") val note: String? = null,
+    @Json(name = "amount") val amount: Double? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -233,23 +332,70 @@ data class EmployeeCommissionSummary(
 @JsonClass(generateAdapter = true)
 data class ManifestCargoLine(
     @Json(name = "warehouse_receipt") val warehouse_receipt: String? = null,
+    @Json(name = "warehouse_receipt_number") val warehouseReceiptNumberField: String? = null,
     @Json(name = "receipt_number") val receipt_number: String? = null,
+    @Json(name = "description") val descriptionField: String? = null,
+    @Json(name = "item_description") val item_description: String? = null,
     @Json(name = "pcs") val pcs: Double? = null,
     @Json(name = "weight") val weight: Double? = null,
     @Json(name = "cbm") val cbm: Double? = null,
     @Json(name = "volume_cbm") val volume_cbm: Double? = null,
-    @Json(name = "item_description") val item_description: String? = null,
-    @Json(name = "container_position") val container_position: String? = null
+    @Json(name = "container_position") val container_position: String? = null,
+    @Json(name = "source_values") val source_values: Map<String, String>? = null,
+    @Json(name = "sourceValues") val sourceValuesField: Map<String, String>? = null
 ) {
-    val displayReceipt: String get() = warehouse_receipt ?: receipt_number ?: "N/A"
+    val warehouseReceiptNumber: String? get() = warehouse_receipt ?: warehouseReceiptNumberField ?: receipt_number
+    val description: String? get() = descriptionField ?: item_description
+    val volumeCbm: Double? get() = cbm ?: volume_cbm
+    val sourceValues: Map<String, String> get() = sourceValuesField ?: source_values ?: emptyMap()
+
+    val displayReceipt: String get() = warehouseReceiptNumber ?: "Not provided"
     val displayPcs: Int get() = pcs?.toInt() ?: 1
     val displayWeight: Double get() = weight ?: 0.0
-    val displayCbm: Double get() = cbm ?: volume_cbm ?: 0.0
-    val displayDescription: String get() = item_description ?: "Cargo item"
-    val displayPosition: String get() = container_position ?: "Standard"
+    val displayCbm: Double get() = volumeCbm ?: 0.0
+    val displayDescription: String get() = description ?: "Not provided"
+    val displayPosition: String get() = container_position ?: "Not provided"
 }
 
 typealias CargoPackageLine = ManifestCargoLine
+
+@JsonClass(generateAdapter = true)
+data class PackageDetails(
+    val id: String,
+    val trackingNumber: String?,
+    val consignee: String?,
+    val phone: String?,
+    val cargoCategory: String?,
+    val freightType: String?,
+    val status: String?,
+    val pcs: Int?,
+    val weight: Double?,
+    val volumeCbm: Double?,
+    val unitPriceUsd: Double?,
+    val totalPriceRmb: Double?,
+    val totalPriceUsd: Double?,
+    val totalPriceKes: Double?,
+    val warehouseReceiptNumber: String?,
+    val containerPosition: String?,
+    val billingFormula: String?,
+    val billingAmount: Double?,
+    val billingCurrency: String?,
+    val billingRate: Double?,
+    val billingTotalCbm: Double?,
+    val manifestLines: List<ManifestCargoLine> = emptyList(),
+    val paymentReference: String? = null,
+    val paymentMethod: String? = null,
+    val paidAt: String? = null,
+    val registeredAt: String? = null,
+    val manifestName: String? = null,
+    val origin: String? = null,
+    val destination: String? = null,
+    val description: String? = null,
+    val salesRep: String? = null,
+    val paymentMode: String? = null,
+    val dateAndSignature: String? = null,
+    val paymentNotificationId: String? = null
+)
 
 
 @JsonClass(generateAdapter = true)
@@ -386,7 +532,12 @@ data class DeleteEmployeeResponse(
 @JsonClass(generateAdapter = true)
 data class ApiErrorBody(
     @Json(name = "error") val error: String? = null,
-    @Json(name = "message") val message: String? = null
+    @Json(name = "message") val message: String? = null,
+    @Json(name = "msg") val msg: String? = null,
+    @Json(name = "error_description") val error_description: String? = null,
+    @Json(name = "error_code") val error_code: String? = null,
+    @Json(name = "hint") val hint: String? = null,
+    @Json(name = "details") val details: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -449,3 +600,48 @@ data class Announcement(
     @Json(name = "target_role") val targetRole: String? = "all",
     @Json(name = "created_at") val createdAt: String? = null
 )
+
+fun CargoPackage.toPackageDetails(childLinesOverride: List<ManifestCargoLine>? = null): PackageDetails {
+    val lines = childLinesOverride ?: effectiveCargoLines
+    return PackageDetails(
+        id = id,
+        trackingNumber = tracking_number.ifBlank { id },
+        consignee = consignee.ifBlank { null },
+        phone = phone,
+        cargoCategory = when (category) {
+            "special_air" -> "Special Air Cargo"
+            "sea" -> "Sea Cargo"
+            else -> if (mode.contains("sea", ignoreCase = true)) "Sea Cargo" else "General Air Cargo"
+        },
+        freightType = mode,
+        status = displayStatus,
+        pcs = pieces,
+        weight = weight,
+        volumeCbm = volume_cbm ?: cbm,
+        unitPriceUsd = unit_price_usd,
+        totalPriceRmb = total_price_rmb,
+        totalPriceUsd = total_price_usd,
+        totalPriceKes = total_price_kes ?: cost,
+        warehouseReceiptNumber = effectiveWarehouseReceipt,
+        containerPosition = effectiveContainerPosition,
+        billingFormula = effectiveBillingFormula,
+        billingAmount = effectiveBillingAmount,
+        billingCurrency = effectiveBillingCurrency,
+        billingRate = effectiveBillingRate,
+        billingTotalCbm = effectiveBillingTotalCbm ?: if (volume_cbm != null && volume_cbm > 0) volume_cbm else cbm,
+        manifestLines = lines,
+        paymentReference = payment_ref,
+        paymentMethod = payment_method,
+        paidAt = paid_at,
+        registeredAt = registered_at ?: imported_at,
+        manifestName = manifest_name,
+        origin = origin,
+        destination = effectiveDestination,
+        description = effectiveDescription,
+        salesRep = sales_rep,
+        paymentMode = payment_mode,
+        dateAndSignature = effectiveDateAndSignature,
+        paymentNotificationId = null
+    )
+}
+

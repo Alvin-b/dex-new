@@ -22,6 +22,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,7 +42,9 @@ import coil.compose.SubcomposeAsyncImageContent
 import coil.request.ImageRequest
 import com.example.data.DexRepository
 import com.example.domain.*
+import com.example.ui.components.AppErrorBanner
 import com.example.ui.theme.*
+import com.example.util.ErrorFormatter
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -57,19 +60,33 @@ fun PaymentEvidenceScreen(
     var activeTab by remember { mutableStateOf(0) } // 0: PENDING INBOX, 1: AUDIT LEDGER
     var evidenceType by remember { mutableStateOf("IMAGE") } // IMAGE vs SMS
 
+    val realtimeNotifications by repository.paymentNotificationsFlow.collectAsStateWithLifecycle()
+    val realtimePackages by repository.packagesFlow.collectAsStateWithLifecycle()
+
     var notifications by remember { mutableStateOf<List<PaymentNotification>>(emptyList()) }
     var packages by remember { mutableStateOf<List<CargoPackage>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
+
+    LaunchedEffect(realtimeNotifications) {
+        notifications = realtimeNotifications
+    }
+
+    LaunchedEffect(realtimePackages) {
+        packages = realtimePackages
+    }
 
     // Upload state
     var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
     var selectedImageBytes by remember { mutableStateOf<ByteArray?>(null) }
     var textContent by remember { mutableStateOf("") }
     var isUploading by remember { mutableStateOf(false) }
+    var uploadErrorMessage by remember { mutableStateOf<String?>(null) }
 
     // Multi-select link dialog state
     var notificationToLink by remember { mutableStateOf<PaymentNotification?>(null) }
     var justUploadedNotification by remember { mutableStateOf<PaymentNotification?>(null) }
+    var notificationToDelete by remember { mutableStateOf<PaymentNotification?>(null) }
+    var isDeletingNotif by remember { mutableStateOf(false) }
 
     // Zoom image dialog state
     var enlargedImageUrl by remember { mutableStateOf<String?>(null) }
@@ -96,7 +113,7 @@ fun PaymentEvidenceScreen(
             isLoading = true
             try {
                 notifications = repository.getPaymentNotifications()
-                packages = repository.getPackages(forceOnline = false)
+                packages = repository.getPackages(forceOnline = true)
             } finally {
                 isLoading = false
             }
@@ -142,9 +159,13 @@ fun PaymentEvidenceScreen(
                     selectedImageUri = null
                     selectedImageBytes = null
                     textContent = ""
+                    uploadErrorMessage = null
                     loadData()
                 } else {
-                    Toast.makeText(context, "Upload issue: ${result.exceptionOrNull()?.localizedMessage ?: "Please try again"}", Toast.LENGTH_SHORT).show()
+                    val err = result.exceptionOrNull()?.localizedMessage ?: "Please try again"
+                    val friendly = ErrorFormatter.format(err, defaultTitle = "Evidence Upload Failed")
+                    uploadErrorMessage = friendly.message
+                    Toast.makeText(context, friendly.message, Toast.LENGTH_SHORT).show()
                     loadData()
                 }
             } finally {
@@ -288,6 +309,18 @@ fun PaymentEvidenceScreen(
                 }
             }
 
+            // Upload error banner
+            uploadErrorMessage?.let { err ->
+                item {
+                    AppErrorBanner(
+                        rawErrorMessage = err,
+                        defaultTitle = "Evidence Upload Failed",
+                        onDismiss = { uploadErrorMessage = null },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
             // JUST UPLOADED PROCEED BANNER
             if (justUploadedNotification != null) {
                 item {
@@ -358,36 +391,38 @@ fun PaymentEvidenceScreen(
                                 color = DexOrange
                             )
 
-                            // Quick sample receipt generator for instant screenshot preview
-                            TextButton(
-                                onClick = {
-                                    scope.launch {
-                                        val randomRef = "QKH" + (1000000..9999999).random()
-                                        val sampleText = "M-PESA Ref: $randomRef Confirmed. KES 18,500 sent to DEX CARGO SERVICES (247247) on 15/09/2026. Consignee: ${session.name}."
-                                        textContent = sampleText
-                                        val tempDir = File(context.filesDir, "payment_evidence").apply { mkdirs() }
-                                        val tempFile = File(tempDir, "temp_sample.jpg")
-                                        com.example.util.ReceiptGenerator.generateReceiptScreenshot(
-                                            notificationId = "PREVIEW",
-                                            amount = 18500.0,
-                                            mpesaRef = randomRef,
-                                            senderPhone = "+254 700 123 456",
-                                            uploadedBy = session.name,
-                                            textContent = sampleText,
-                                            outputFile = tempFile
-                                        )
-                                        if (tempFile.exists()) {
-                                            selectedImageBytes = tempFile.readBytes()
-                                            selectedImageUri = Uri.fromFile(tempFile)
+                            if (com.example.BuildConfig.DEBUG) {
+                                // Sample receipt generator only in debug builds
+                                TextButton(
+                                    onClick = {
+                                        scope.launch {
+                                            val randomRef = "QKH" + (1000000..9999999).random()
+                                            val sampleText = "M-PESA Ref: $randomRef Confirmed. KES 18,500 sent to DEX CARGO SERVICES (247247) on 15/09/2026. Consignee: ${session.name}."
+                                            textContent = sampleText
+                                            val tempDir = File(context.filesDir, "payment_evidence").apply { mkdirs() }
+                                            val tempFile = File(tempDir, "temp_sample.jpg")
+                                            com.example.util.ReceiptGenerator.generateReceiptScreenshot(
+                                                notificationId = "PREVIEW",
+                                                amount = 18500.0,
+                                                mpesaRef = randomRef,
+                                                senderPhone = "+254 700 123 456",
+                                                uploadedBy = session.name,
+                                                textContent = sampleText,
+                                                outputFile = tempFile
+                                            )
+                                            if (tempFile.exists()) {
+                                                selectedImageBytes = tempFile.readBytes()
+                                                selectedImageUri = Uri.fromFile(tempFile)
+                                            }
+                                            Toast.makeText(context, "Sample receipt attached (DEBUG mode)", Toast.LENGTH_SHORT).show()
                                         }
-                                        Toast.makeText(context, "Sample M-PESA receipt screenshot attached!", Toast.LENGTH_SHORT).show()
-                                    }
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Icon(Icons.Default.AutoFixHigh, contentDescription = null, tint = DexOrangeLight, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Use Sample Receipt", style = MaterialTheme.typography.labelSmall, color = DexOrangeLight)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Icon(Icons.Default.AutoFixHigh, contentDescription = null, tint = DexOrangeLight, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Debug Sample Receipt", style = MaterialTheme.typography.labelSmall, color = DexOrangeLight)
+                                }
                             }
                         }
 
@@ -624,7 +659,8 @@ fun PaymentEvidenceScreen(
                     linkedPackages = linkedPkgs,
                     repository = repository,
                     onLinkPayment = { notificationToLink = notif },
-                    onImageClick = { url -> enlargedImageUrl = url }
+                    onImageClick = { url -> enlargedImageUrl = url },
+                    onDelete = { notificationToDelete = notif }
                 )
             }
         }
@@ -665,6 +701,66 @@ fun PaymentEvidenceScreen(
                     }
                     notificationToLink = null
                     loadData()
+                    // After success, refresh packages, revenue summary, commissions, and payment evidence
+                    repository.getPackages(forceOnline = true)
+                    repository.getRevenueSummary()
+                    repository.getCommissions()
+                    repository.getPaymentNotifications()
+                }
+            }
+        )
+    }
+
+    // DELETE NOTIFICATION DIALOG
+    notificationToDelete?.let { notif ->
+        AlertDialog(
+            onDismissRequest = { if (!isDeletingNotif) notificationToDelete = null },
+            containerColor = DexNavyCard,
+            title = {
+                Text(
+                    text = "Delete Payment Evidence",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = Color.White
+                )
+            },
+            text = {
+                Text(
+                    text = "Are you sure you want to delete payment notification ${notif.notification_number ?: notif.id}? This will remove it from the backend and from all devices in real time.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = DexTextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            isDeletingNotif = true
+                            val res = repository.deletePaymentNotification(notif.id)
+                            isDeletingNotif = false
+                            notificationToDelete = null
+                            if (res.isSuccess) {
+                                Toast.makeText(context, "Payment evidence deleted", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Delete failed: ${res.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = DexError),
+                    enabled = !isDeletingNotif
+                ) {
+                    if (isDeletingNotif) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(16.dp))
+                    } else {
+                        Text("Delete")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { notificationToDelete = null },
+                    enabled = !isDeletingNotif
+                ) {
+                    Text("Cancel", color = DexTextSecondary)
                 }
             }
         )
@@ -734,12 +830,12 @@ fun PaymentEvidenceScreen(
                             } else if (state is AsyncImagePainter.State.Error) {
                                 val notifMatch = notifications.find { it.id == url || it.image_url == url }
                                 if (notifMatch != null) {
-                                    PaymentProofVoucherCard(notif = notifMatch)
+                                    NoImageAttachedCard(notif = notifMatch)
                                 } else {
                                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(16.dp)) {
-                                        Icon(Icons.Default.ReceiptLong, contentDescription = null, tint = DexOrange, modifier = Modifier.size(48.dp))
+                                        Icon(Icons.Default.ImageNotSupported, contentDescription = null, tint = DexTextMuted, modifier = Modifier.size(48.dp))
                                         Spacer(Modifier.height(8.dp))
-                                        Text("Official Payment Evidence Screenshot", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold), color = DexOrangeLight)
+                                        Text("No image attached", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold), color = DexTextMuted)
                                     }
                                 }
                             } else {
@@ -759,8 +855,8 @@ fun PaymentEvidenceScreen(
 /**
  * Payment Notification Card.
  * Adheres strictly to:
- * - Direct public URL loading via AsyncImage
- * - Styled fallback icon/placeholder if missing or failed
+ * - Direct signed backend URL loading via AsyncImage
+ * - Styled fallback icon/placeholder if missing or failed (never fake vouchers)
  * - Linked package chips prominently displayed on card
  */
 @Composable
@@ -769,12 +865,32 @@ fun PaymentNotificationCard(
     linkedPackages: List<CargoPackage>,
     repository: DexRepository,
     onLinkPayment: () -> Unit,
-    onImageClick: (String) -> Unit
+    onImageClick: (String) -> Unit,
+    onDelete: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isLinked = notif.status.equals("LINKED", ignoreCase = true)
-    val resolvedUrl = remember(notif.image_url) {
-        repository.resolveEvidenceImageUrl(notif.image_url)
+    var resolvedUrl by remember(notif.id, notif.image_url) {
+        mutableStateOf(repository.resolveEvidenceImageUrl(notif.image_url))
+    }
+    var isFetchingUrl by remember(notif.id) { mutableStateOf(false) }
+
+    LaunchedEffect(notif.id, notif.image_url) {
+        if (resolvedUrl == null && (notif.has_image == true || notif.displayHasImage)) {
+            isFetchingUrl = true
+            resolvedUrl = repository.getEvidenceUrlForNotification(notif.id, notif.image_url)
+            isFetchingUrl = false
+        }
+    }
+
+    val reloadUrl: () -> Unit = {
+        scope.launch {
+            val freshRes = repository.getPaymentEvidence(notif.id)
+            if (freshRes.isSuccess) {
+                resolvedUrl = freshRes.getOrNull()?.resolvedUrl
+            }
+        }
     }
 
     Card(
@@ -803,38 +919,47 @@ fun PaymentNotificationCard(
                     )
                 }
 
-                Surface(
-                    color = if (isLinked) DexSuccess.copy(alpha = 0.2f) else DexWarning.copy(alpha = 0.2f),
-                    shape = RoundedCornerShape(6.dp)
-                ) {
-                    Text(
-                        text = notif.status.uppercase(),
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = if (isLinked) DexSuccess else DexWarning,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        color = if (isLinked) DexSuccess.copy(alpha = 0.2f) else DexWarning.copy(alpha = 0.2f),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = notif.status.uppercase(),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = if (isLinked) DexSuccess else DexWarning,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+
+                    if (onDelete != null) {
+                        Spacer(Modifier.width(4.dp))
+                        IconButton(
+                            onClick = onDelete,
+                            modifier = Modifier
+                                .size(28.dp)
+                                .testTag("delete_notif_btn_${notif.id}")
+                        ) {
+                            Icon(
+                                Icons.Default.DeleteOutline,
+                                contentDescription = "Delete payment evidence",
+                                tint = DexTextMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
                 }
             }
 
             Spacer(Modifier.height(8.dp))
 
-            val cardImageModel: Any? = remember(notif.id, notif.image_url, resolvedUrl) {
-                val bytes = repository.getEvidenceImageBytes(notif.id)
-                if (bytes != null && bytes.isNotEmpty()) {
-                    bytes
-                } else if (resolvedUrl?.startsWith("file://") == true) {
-                    val f = File(resolvedUrl.removePrefix("file://"))
-                    if (f.exists()) f else resolvedUrl
-                } else if (resolvedUrl?.startsWith("/") == true) {
-                    val f = File(resolvedUrl)
-                    if (f.exists()) f else resolvedUrl
-                } else {
-                    resolvedUrl
-                }
-            }
+            val hasImage = (notif.has_image == true || notif.displayHasImage) &&
+                    (resolvedUrl != null || repository.getEvidenceImageBytes(notif.id) != null)
+
+            val cardImageModel: Any? = repository.getEvidenceImageBytes(notif.id) ?: resolvedUrl
 
             // Evidence screenshot / receipt image: direct high-priority rendering
-            if (cardImageModel != null) {
+            if (hasImage && cardImageModel != null) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -862,7 +987,10 @@ fun PaymentNotificationCard(
                                 }
                             }
                             is AsyncImagePainter.State.Error -> {
-                                PaymentProofVoucherCard(notif = notif)
+                                LaunchedEffect(state) {
+                                    reloadUrl()
+                                }
+                                NoImageAttachedCard(notif = notif)
                             }
                             else -> {
                                 SubcomposeAsyncImageContent(
@@ -896,7 +1024,7 @@ fun PaymentNotificationCard(
                 }
                 Spacer(Modifier.height(10.dp))
             } else {
-                PaymentProofVoucherCard(notif = notif)
+                NoImageAttachedCard(notif = notif)
                 Spacer(Modifier.height(10.dp))
             }
 
@@ -1086,113 +1214,59 @@ fun PaymentNotificationCard(
 }
 
 @Composable
-fun PaymentProofVoucherCard(notif: PaymentNotification) {
+fun NoImageAttachedCard(notif: PaymentNotification) {
     Surface(
-        color = Color(0xFF0F1E36),
+        color = DexNavySurfaceVariant,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, Color(0xFF1E3A5F)),
+        border = BorderStroke(1.dp, DexNavyBorder),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            // Header strip: M-PESA / Bank digital receipt header
-            Surface(
-                color = if (notif.text_content?.contains("Equity", ignoreCase = true) == true) Color(0xFF8B2500) else Color(0xFF006837),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Default.Verified,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (notif.text_content?.contains("Equity", ignoreCase = true) == true) "EQUITY RTGS RECEIPT" else "SAFARICOM M-PESA RECEIPT",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp),
-                            color = Color.White
-                        )
-                    }
-                    Text(
-                        text = "VERIFIED SLIP",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = Color.White.copy(alpha = 0.9f)
-                    )
-                }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                Icons.Default.ImageNotSupported,
+                contentDescription = null,
+                tint = DexTextMuted,
+                modifier = Modifier.size(36.dp)
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "No image attached",
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = DexTextSecondary
+            )
+            if (!notif.note.isNullOrBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = notif.note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = DexOrangeLight
+                )
             }
-
-            Column(modifier = Modifier.padding(12.dp)) {
-                // Amount and Reference row
+            if (notif.amount != null || !notif.mpesa_receipt.isNullOrBlank()) {
+                Spacer(Modifier.height(8.dp))
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    notif.amount?.let { amt ->
                         Text(
-                            text = "AMOUNT RECEIVED",
+                            text = "KES ${"%,.0f".format(amt)}",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = DexTextSecondary
-                        )
-                        val displayAmount = notif.amount ?: com.example.util.ReceiptGenerator.parseAmountFromText(notif.text_content) ?: 0.0
-                        Text(
-                            text = if (displayAmount > 0) "KES ${"%,.2f".format(displayAmount)}" else "PAID (VERIFIED)",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             color = DexSuccess
                         )
                     }
-
-                    val displayRef = notif.mpesa_receipt ?: com.example.util.ReceiptGenerator.parseRefFromText(notif.text_content) ?: notif.notification_number ?: notif.id
-                    Surface(
-                        color = DexNavyCard,
-                        shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(1.dp, DexOrange.copy(alpha = 0.5f))
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            horizontalAlignment = Alignment.End
-                        ) {
-                            Text(
-                                text = "REF NUMBER",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = DexTextMuted
-                            )
-                            Text(
-                                text = displayRef,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace
-                                ),
-                                color = DexOrangeLight
-                            )
-                        }
+                    if (!notif.mpesa_receipt.isNullOrBlank()) {
+                        Text(
+                            text = "Ref: ${notif.mpesa_receipt}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = DexTextMuted
+                        )
                     }
-                }
-
-                Spacer(Modifier.height(8.dp))
-
-                // Organization & Date
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Payee: DEX CARGO (247247)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = DexTextSecondary
-                    )
-                    Text(
-                        text = "By: ${notif.uploaded_by ?: "Staff"}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = DexTextSecondary
-                    )
                 }
             }
         }
@@ -1214,7 +1288,7 @@ fun MultiSelectLinkDialog(
     var selectedAllocations by remember { mutableStateOf<Map<String, Double>>(emptyMap()) }
 
     val unlinkedPackages = remember(allPackages) {
-        allPackages.filter { !it.isClearedOrBeyond }
+        allPackages.filter { !it.isClearedOrBeyond && !it.isPaid }
     }
 
     val filteredPackages = remember(unlinkedPackages, searchQuery) {

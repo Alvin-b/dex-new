@@ -21,7 +21,9 @@ import androidx.compose.ui.unit.dp
 import com.example.data.DexRepository
 import com.example.domain.CargoPackage
 import com.example.domain.MpesaPaymentResult
+import com.example.ui.components.AppErrorBanner
 import com.example.ui.theme.*
+import com.example.util.ErrorFormatter
 import kotlinx.coroutines.launch
 
 @Composable
@@ -240,7 +242,7 @@ fun MpesaStkPushDialog(
                                         color = DexTextPrimary
                                     )
                                     Text(
-                                        "Payment has been allocated to ${pkg.trackingNumber} and verified in Supabase.",
+                                        "Payment has been allocated to ${pkg.trackingNumber} and verified.",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = DexTextSecondary
                                     )
@@ -248,33 +250,11 @@ fun MpesaStkPushDialog(
                             }
                         }
                         is MpesaPaymentResult.Failed -> {
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = DexError.copy(alpha = 0.15f)),
-                                shape = RoundedCornerShape(8.dp),
+                            AppErrorBanner(
+                                rawErrorMessage = outcome.reason,
+                                defaultTitle = "Payment Unsuccessful",
                                 modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = DexError)
-                                    Spacer(Modifier.width(8.dp))
-                                    Column {
-                                        Text(
-                                            "Payment Unsuccessful",
-                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
-                                            color = DexError
-                                        )
-                                        Text(
-                                            outcome.reason,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = DexTextPrimary
-                                        )
-                                    }
-                                }
-                            }
+                            )
                         }
                         is MpesaPaymentResult.Timeout -> {
                             Card(

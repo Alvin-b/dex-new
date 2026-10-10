@@ -28,6 +28,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ui.components.AppErrorBanner
 import com.example.ui.components.DexLogisticsBrandLogo
 import com.example.ui.theme.*
 
@@ -35,11 +36,13 @@ import com.example.ui.theme.*
 fun LoginScreen(
     onLogin: (String, String) -> Unit,
     isLoading: Boolean = false,
-    errorMessage: String? = null
+    errorMessage: String? = null,
+    onDismissError: () -> Unit = {}
 ) {
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
+    var validationError by remember { mutableStateOf<String?>(null) }
     val focusManager = LocalFocusManager.current
 
     val bgDark = Color(0xFF09101A)
@@ -95,24 +98,20 @@ fun LoginScreen(
 
             Spacer(Modifier.height(28.dp))
 
-            // Error banner if any
-            if (!errorMessage.isNullOrBlank()) {
-                Surface(
+            // Modern, user-friendly Error Banner
+            val activeError = validationError ?: errorMessage
+            if (!activeError.isNullOrBlank()) {
+                AppErrorBanner(
+                    rawErrorMessage = activeError,
+                    defaultTitle = "Sign In Failed",
+                    onDismiss = {
+                        validationError = null
+                        onDismissError()
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .widthIn(max = 420.dp),
-                    color = DexError.copy(alpha = 0.12f),
-                    border = BorderStroke(1.dp, DexError.copy(alpha = 0.35f)),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text(
-                        text = errorMessage,
-                        color = DexError,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(14.dp),
-                        textAlign = TextAlign.Center
-                    )
-                }
+                        .widthIn(max = 420.dp)
+                )
                 Spacer(Modifier.height(16.dp))
             }
 
@@ -142,9 +141,24 @@ fun LoginScreen(
 
                     Spacer(Modifier.height(8.dp))
 
+                    val handleSignIn = {
+                        focusManager.clearFocus()
+                        val cleanEmail = email.trim()
+                        if (!cleanEmail.contains("@")) {
+                            validationError = "Please enter a valid work email address (e.g. name@dexcargo.com)."
+                        } else {
+                            validationError = null
+                            onLogin(cleanEmail, password)
+                        }
+                    }
+
                     OutlinedTextField(
                         value = email,
-                        onValueChange = { email = it },
+                        onValueChange = {
+                            email = it
+                            if (validationError != null) validationError = null
+                            if (!errorMessage.isNullOrBlank()) onDismissError()
+                        },
                         singleLine = true,
                         leadingIcon = {
                             Icon(
@@ -191,7 +205,11 @@ fun LoginScreen(
 
                     OutlinedTextField(
                         value = password,
-                        onValueChange = { password = it },
+                        onValueChange = {
+                            password = it
+                            if (validationError != null) validationError = null
+                            if (!errorMessage.isNullOrBlank()) onDismissError()
+                        },
                         singleLine = true,
                         visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                         leadingIcon = {
@@ -221,9 +239,8 @@ fun LoginScreen(
                         ),
                         keyboardActions = KeyboardActions(
                             onDone = {
-                                focusManager.clearFocus()
                                 if (email.isNotBlank() && password.isNotBlank() && !isLoading) {
-                                    onLogin(email.trim(), password)
+                                    handleSignIn()
                                 }
                             }
                         ),
@@ -247,10 +264,7 @@ fun LoginScreen(
 
                     // Sign In Button
                     Button(
-                        onClick = {
-                            focusManager.clearFocus()
-                            onLogin(email.trim(), password)
-                        },
+                        onClick = { handleSignIn() },
                         enabled = !isLoading && email.isNotBlank() && password.isNotBlank(),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = signInBlue,

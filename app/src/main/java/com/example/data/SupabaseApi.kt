@@ -95,12 +95,23 @@ interface SupabaseApi {
         @Query("limit") limit: Int = 500
     ): Response<List<CargoPackage>>
 
+    @GET("rest/v1/cargo_packages")
+    suspend fun getCargoPackageById(
+        @Query("id") idFilter: String, // e.g. "eq.<id>"
+        @Query("select") select: String = "*"
+    ): Response<List<CargoPackage>>
+
     @PATCH("rest/v1/cargo_packages")
     suspend fun updateCargoPackage(
         @Query("id") idFilter: String, // e.g. "eq.<id>"
         @Header("Prefer") prefer: String = "return=representation",
         @Body updates: Map<String, @JvmSuppressWildcards Any?>
     ): Response<List<CargoPackage>>
+
+    @DELETE("rest/v1/cargo_packages")
+    suspend fun deleteCargoPackage(
+        @Query("id") idFilter: String // e.g. "eq.<id>"
+    ): Response<Unit>
 
     @POST("rest/v1/payment_notifications")
     suspend fun createPaymentNotification(
@@ -114,6 +125,11 @@ interface SupabaseApi {
         @Header("Prefer") prefer: String = "return=representation",
         @Body updates: Map<String, @JvmSuppressWildcards Any?>
     ): Response<List<PaymentNotification>>
+
+    @DELETE("rest/v1/payment_notifications")
+    suspend fun deletePaymentNotification(
+        @Query("id") idFilter: String // e.g. "eq.<id>"
+    ): Response<Unit>
 
     @GET("rest/v1/payment_notifications")
     suspend fun getPaymentNotifications(

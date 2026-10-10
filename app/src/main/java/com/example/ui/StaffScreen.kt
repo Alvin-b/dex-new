@@ -27,7 +27,9 @@ import com.example.domain.CreateEmployeeRequest
 import com.example.domain.Employee
 import com.example.domain.UserRole
 import com.example.domain.UserSession
+import com.example.ui.components.AppErrorBanner
 import com.example.ui.theme.*
+import com.example.util.ErrorFormatter
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -199,27 +201,13 @@ fun StaffScreen(
             // Error banner if any
             if (errorMessage != null) {
                 item {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(containerColor = DexError.copy(alpha = 0.15f)),
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Default.Warning, contentDescription = null, tint = DexError)
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                text = errorMessage.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = DexError,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
+                    AppErrorBanner(
+                        rawErrorMessage = errorMessage,
+                        defaultTitle = "Unable to Load Staff",
+                        onDismiss = { errorMessage = null },
+                        onRetry = { loadStaff() },
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
 
@@ -689,7 +677,8 @@ fun StaffScreen(
                                 loadStaff()
                             } else {
                                 val err = result.exceptionOrNull()?.message ?: "Failed to create staff account"
-                                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                                val friendly = ErrorFormatter.formatMessage(err, "Failed to create staff account")
+                                Toast.makeText(context, friendly, Toast.LENGTH_LONG).show()
                             }
                         }
                     },
@@ -755,7 +744,8 @@ fun StaffScreen(
                                 loadStaff()
                             } else {
                                 val err = result.exceptionOrNull()?.message ?: "Failed to delete employee"
-                                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                                val friendly = ErrorFormatter.formatMessage(err, "Failed to delete employee")
+                                Toast.makeText(context, friendly, Toast.LENGTH_LONG).show()
                             }
                         }
                     },
@@ -820,7 +810,8 @@ fun StaffScreen(
                                 loadStaff()
                             } else {
                                 val err = result.exceptionOrNull()?.message ?: "Failed to update status"
-                                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                                val friendly = ErrorFormatter.formatMessage(err, "Failed to update status")
+                                Toast.makeText(context, friendly, Toast.LENGTH_LONG).show()
                             }
                         }
                     },

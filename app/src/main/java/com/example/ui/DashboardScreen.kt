@@ -14,6 +14,7 @@ import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -22,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -86,10 +88,15 @@ fun DashboardScreen(
             NavigationBar(
                 containerColor = Color(0xFF0D1520),
                 contentColor = DexOrange,
-                modifier = Modifier.height(64.dp)
+                windowInsets = NavigationBarDefaults.windowInsets
             ) {
                 bottomTabs.forEachIndexed { index, tab ->
                     val isSelected = secondaryTab == null && selectedTabIndex == index
+                    val tabLabel = when (tab) {
+                        DashboardTab.Manifest -> "Manifest"
+                        DashboardTab.Tracking -> "Tracking"
+                        else -> tab.title
+                    }
                     NavigationBarItem(
                         selected = isSelected,
                         onClick = {
@@ -105,20 +112,24 @@ fun DashboardScreen(
                         },
                         label = {
                             Text(
-                                tab.title,
+                                text = tabLabel,
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                                     fontSize = 10.sp
-                                )
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         },
+                        alwaysShowLabel = true,
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = DexOrange,
                             selectedTextColor = DexOrange,
                             indicatorColor = Color(0xFF421C0D), // Rounded orange-tinted pill matching screenshot
                             unselectedIconColor = Color(0xFF64748B),
                             unselectedTextColor = Color(0xFF64748B)
-                        )
+                        ),
+                        modifier = Modifier.testTag("nav_tab_${tab.title.lowercase().replace(" ", "_")}")
                     )
                 }
             }
@@ -129,6 +140,7 @@ fun DashboardScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
         ) {
             when (currentTab) {
                 DashboardTab.Dashboard -> OverviewView(
@@ -222,10 +234,18 @@ fun OverviewView(
     onLogout: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val realtimePackages by repository.packagesFlow.collectAsStateWithLifecycle()
     var packages by remember { mutableStateOf<List<CargoPackage>>(emptyList()) }
     var employees by remember { mutableStateOf<List<Employee>>(emptyList()) }
     var revenueSummary by remember { mutableStateOf<RevenueSummary?>(null) }
     var isLoading by remember { mutableStateOf(false) }
+
+    LaunchedEffect(realtimePackages) {
+        packages = realtimePackages
+        scope.launch {
+            revenueSummary = repository.getRevenueSummary()
+        }
+    }
 
     fun refreshData() {
         scope.launch {
