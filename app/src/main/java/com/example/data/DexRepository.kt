@@ -466,7 +466,8 @@ class DexRepository(
     fun resolveEvidenceImageUrl(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
         if (raw.startsWith("file://")) {
-            return raw
+            val file = java.io.File(raw.removePrefix("file://"))
+            return if (file.exists()) raw else null
         }
         if (raw.startsWith("/")) {
             val file = java.io.File(raw)
@@ -564,28 +565,48 @@ class DexRepository(
 
     suspend fun track(trackingNumber: String): TrackingResponse = withContext(Dispatchers.IO) {
         val cleanNumber = trackingNumber.trim()
+        val normalizedQuery = cleanNumber.replace(" ", "")
 
-        // 1. Try resolving package from local Room database by tracking, ID, description/remark, or phone
-        val allLocal = try { database.cargoPackageDao().getAllPackages().map { it.toDomain() } } catch (_: Throwable) { emptyList() }
-        var foundPkg: CargoPackage? = allLocal.firstOrNull {
-            it.tracking_number.equals(cleanNumber, ignoreCase = true) ||
-            it.id.equals(cleanNumber, ignoreCase = true) ||
-            it.descriptionField.orEmpty().contains(cleanNumber, ignoreCase = true) ||
-            it.phone.orEmpty().replace(" ", "").contains(cleanNumber.replace(" ", ""), ignoreCase = true)
+        fun matchesPackage(pkg: CargoPackage): Boolean {
+            return pkg.tracking_number.equals(cleanNumber, ignoreCase = true) ||
+                pkg.id.equals(cleanNumber, ignoreCase = true) ||
+                pkg.effectiveWarehouseReceipt.orEmpty().equals(cleanNumber, ignoreCase = true) ||
+                pkg.tracking_number.contains(cleanNumber, ignoreCase = true) ||
+                pkg.descriptionField.orEmpty().contains(cleanNumber, ignoreCase = true) ||
+                pkg.phone.orEmpty().replace(" ", "").let { it.isNotBlank() && normalizedQuery.length >= 6 && it.contains(normalizedQuery, ignoreCase = true) }
         }
 
-        // 2. If not found locally, query packages from Supabase
+        // 1. Try targeted lookup directly in Supabase first so packages beyond the cached 500 are found
+        var foundPkg: CargoPackage? = null
+        try {
+            val targetedResp = supabaseApi.searchCargoPackagesByTracking(
+                trackingFilter = "ilike.*$cleanNumber*"
+            )
+            if (targetedResp.isSuccessful && !targetedResp.body().isNullOrEmpty()) {
+                val matches = targetedResp.body()!!
+                foundPkg = matches.firstOrNull { it.tracking_number.equals(cleanNumber, ignoreCase = true) }
+                    ?: matches.firstOrNull()
+                if (foundPkg != null) {
+                    try { database.cargoPackageDao().insertPackages(listOf(CachedCargoPackage.fromDomain(foundPkg))) } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {}
+
+        // 2. Fallback to local Room cache (matches tracking #, id, receipt, description, or phone)
+        if (foundPkg == null) {
+            val allLocal = try { database.cargoPackageDao().getAllPackages().map { it.toDomain() } } catch (_: Throwable) { emptyList() }
+            foundPkg = allLocal.firstOrNull { it.tracking_number.equals(cleanNumber, ignoreCase = true) || it.id.equals(cleanNumber, ignoreCase = true) }
+                ?: allLocal.firstOrNull { matchesPackage(it) }
+        }
+
+        // 3. Broader Supabase fallback if still not found locally
         if (foundPkg == null) {
             try {
                 val resp = supabaseApi.getCargoPackages()
                 if (resp.isSuccessful && !resp.body().isNullOrEmpty()) {
                     val onlinePkgs = resp.body()!!
-                    foundPkg = onlinePkgs.firstOrNull {
-                        it.tracking_number.equals(cleanNumber, ignoreCase = true) ||
-                        it.id.equals(cleanNumber, ignoreCase = true) ||
-                        it.descriptionField.orEmpty().contains(cleanNumber, ignoreCase = true) ||
-                        it.phone.orEmpty().replace(" ", "").contains(cleanNumber.replace(" ", ""), ignoreCase = true)
-                    }
+                    foundPkg = onlinePkgs.firstOrNull { it.tracking_number.equals(cleanNumber, ignoreCase = true) || it.id.equals(cleanNumber, ignoreCase = true) }
+                        ?: onlinePkgs.firstOrNull { matchesPackage(it) }
                     if (foundPkg != null) {
                         try { database.cargoPackageDao().insertPackages(listOf(CachedCargoPackage.fromDomain(foundPkg))) } catch (_: Throwable) {}
                     }
@@ -593,52 +614,79 @@ class DexRepository(
             } catch (_: Throwable) {}
         }
 
-        // 3. Build China tracking timeline & carrier details
-        val timeline = ChinaTrackingHelper.buildChinaTimeline(cleanNumber, foundPkg)
+        // 4. Build honest DEX record timeline (zero fabricated events or flight numbers)
+        val dexTimeline = ChinaTrackingHelper.buildChinaTimeline(cleanNumber, foundPkg)
+        val defaultLookups = ChinaTrackingHelper.defaultManualLookups(cleanNumber)
 
-        // 4. Also attempt external backend if available
-        var backendEvents = emptyList<TrackingEvent>()
+        // 5. Query live backend tracking endpoint with bearer auth + 401 refresh retry
+        var backendBody: TrackingResponse? = null
+        var backendNotice: String? = null
         try {
-            val response = backendApi.trackPackage(cleanNumber)
+            var response = backendApi.trackPackage(freshAdminBearer(), cleanNumber)
+            if (!response.isSuccessful && response.code() == 401 && refreshSession()) {
+                response = backendApi.trackPackage(freshAdminBearer(), cleanNumber)
+            }
             if (response.isSuccessful && response.body() != null) {
-                val be = response.body()!!.events
-                if (be.isNotEmpty()) {
-                    backendEvents = be
+                backendBody = response.body()
+            } else {
+                backendNotice = when (response.code()) {
+                    401, 403 -> "Live carrier API is currently unavailable (auth rejected). Use the carrier trackers below."
+                    404 -> "No live carrier scans returned for this tracking number. Try the carrier trackers below."
+                    else -> "Live carrier tracking temporarily unavailable (HTTP ${response.code()}). Try the carrier trackers below."
                 }
             }
-        } catch (_: Throwable) {}
-
-        val combinedEvents = if (backendEvents.isNotEmpty()) {
-            (backendEvents + timeline.events).distinctBy { "${it.time}_${it.status}" }
-        } else {
-            timeline.events
+        } catch (_: Throwable) {
+            backendNotice = "Could not reach live carrier tracking service. Check your connection or use the carrier trackers below."
         }
 
+        val backendEvents = buildList {
+            backendBody?.events?.let { addAll(it) }
+            backendBody?.externalTimeline?.let { addAll(it) }
+            backendBody?.internalTimeline?.let { addAll(it) }
+        }
+        val combinedEvents = (backendEvents + dexTimeline.events)
+            .filter { it.status.isNotBlank() }
+            .distinctBy { "${it.time.orEmpty()}_${it.status}" }
+
+        val mergedManualLookup = defaultLookups + (backendBody?.manual_lookup ?: emptyMap())
+        val isFoundInDex = foundPkg != null || backendBody?.isFoundInDex == true
+        val resolvedNotice = backendBody?.systemNotice?.takeIf { it.isNotBlank() }
+            ?: if (foundPkg != null) dexTimeline.systemNotice else (backendNotice ?: dexTimeline.systemNotice)
+
         TrackingResponse(
-            trackingNumber = cleanNumber,
-            foundInSystem = foundPkg != null,
-            latestStatus = foundPkg?.status?.uppercase() ?: timeline.statusBadge,
+            trackingNumber = backendBody?.trackingNumber?.takeIf { it.isNotBlank() } ?: cleanNumber,
+            foundInSystem = isFoundInDex,
+            found_in_dex = backendBody?.found_in_dex ?: (foundPkg != null),
+            latestStatus = backendBody?.latestStatus?.takeIf { it.isNotBlank() }
+                ?: if (foundPkg != null) dexTimeline.statusBadge else if (backendEvents.isNotEmpty()) backendEvents.first().status else "EXTERNAL LOOKUP",
             events = combinedEvents,
-            provider = "DEX China Freight & Logistics",
-            externalCarrier = timeline.carrier.directCarrierName,
-            internalTimeline = timeline.events,
-            chinaCarrierEn = timeline.carrier.nameEn,
-            chinaCarrierZh = timeline.carrier.nameZh,
-            originWarehouse = timeline.originCity,
-            destinationCity = timeline.destinationCity,
-            consignee = foundPkg?.consignee,
-            weightKg = foundPkg?.weight,
-            volumeCbm = foundPkg?.volume_cbm,
-            pieces = foundPkg?.pcs,
-            mode = foundPkg?.mode,
-            costKes = foundPkg?.cost,
-            isPaid = foundPkg?.isPaid ?: false,
-            flightDetails = timeline.flightDetails,
-            progressStep = timeline.currentStep,
-            stepTitle = timeline.stepTitle,
-            directCarrierUrl = timeline.carrier.directTrackingUrl,
-            alreadyInKenyaSystem = timeline.alreadyInKenyaSystem,
-            systemNotice = timeline.systemNotice
+            provider = backendBody?.provider ?: if (backendBody != null) "DEX Live Tracking" else "DEX Warehouse",
+            externalCarrier = backendBody?.externalCarrier ?: dexTimeline.carrier.directCarrierName,
+            internalTimeline = backendBody?.internalTimeline?.takeIf { it.isNotEmpty() } ?: dexTimeline.events,
+            externalTimeline = backendBody?.externalTimeline ?: emptyList(),
+            chinaCarrierEn = backendBody?.chinaCarrierEn ?: dexTimeline.carrier.nameEn,
+            chinaCarrierZh = backendBody?.chinaCarrierZh ?: dexTimeline.carrier.nameZh,
+            originWarehouse = backendBody?.originWarehouse ?: dexTimeline.originCity,
+            destinationCity = backendBody?.destinationCity ?: dexTimeline.destinationCity,
+            consignee = backendBody?.consignee ?: foundPkg?.consignee,
+            weightKg = backendBody?.weightKg ?: foundPkg?.weight,
+            volumeCbm = backendBody?.volumeCbm ?: foundPkg?.volume_cbm,
+            pieces = backendBody?.pieces ?: foundPkg?.pcs,
+            mode = backendBody?.mode ?: foundPkg?.mode,
+            costKes = backendBody?.costKes ?: foundPkg?.cost,
+            isPaid = foundPkg?.isPaid ?: backendBody?.isPaid ?: false,
+            flightDetails = backendBody?.flightDetails ?: dexTimeline.flightDetails,
+            progressStep = when {
+                backendBody?.progressStep != null && backendBody.progressStep > 1 -> backendBody.progressStep
+                foundPkg != null -> dexTimeline.currentStep
+                backendEvents.isNotEmpty() -> 2
+                else -> 1
+            },
+            stepTitle = backendBody?.stepTitle ?: dexTimeline.stepTitle,
+            directCarrierUrl = backendBody?.directCarrierUrl?.takeIf { it.isNotBlank() } ?: dexTimeline.carrier.directTrackingUrl,
+            alreadyInKenyaSystem = backendBody?.alreadyInKenyaSystem == true || foundPkg != null,
+            systemNotice = resolvedNotice,
+            manual_lookup = mergedManualLookup
         )
     }
 
@@ -666,47 +714,6 @@ class DexRepository(
         try {
             database.inboundWatchDao().updateStage(trackingNumber, stage, step)
         } catch (_: Throwable) {}
-    }
-
-    suspend fun importManifest(
-        fileBytes: ByteArray,
-        fileName: String,
-        category: String,
-        commit: Boolean
-    ): Result<ManifestImportResponse> = withContext(Dispatchers.IO) {
-        try {
-            val filePart = MultipartBody.Part.createFormData(
-                "file",
-                fileName,
-                fileBytes.toRequestBody("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".toMediaTypeOrNull())
-            )
-            val categoryPart = category.toRequestBody("text/plain".toMediaTypeOrNull())
-            val commitPart = commit.toString().toRequestBody("text/plain".toMediaTypeOrNull())
-
-            val bearer = freshAdminBearer()
-            val response = backendApi.importManifest(bearer, filePart, categoryPart, commitPart)
-            if (response.isSuccessful && response.body() != null) {
-                val result = response.body()!!
-                if (commit) {
-                    // Re-fetch packages from backend/Supabase
-                    getPackages(forceOnline = true)
-                }
-                Result.success(result)
-            } else {
-                if (response.code() == 401 && refreshSession()) {
-                    val retry = backendApi.importManifest(freshAdminBearer(), filePart, categoryPart, commitPart)
-                    if (retry.isSuccessful && retry.body() != null) {
-                        val result = retry.body()!!
-                        if (commit) getPackages(forceOnline = true)
-                        return@withContext Result.success(result)
-                    }
-                }
-                val errMsg = extractErrorMessage(response, "Manifest import failed")
-                Result.failure(Exception(errMsg))
-            }
-        } catch (e: Throwable) {
-            Result.failure(e)
-        }
     }
 
     val evidenceImageBytesCache = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
@@ -746,43 +753,22 @@ class DexRepository(
             val evidenceDir = java.io.File(context.filesDir, "payment_evidence").apply { mkdirs() }
             val localFile = java.io.File(evidenceDir, "$notificationId.jpg")
 
-            if (bytes != null && bytes.isNotEmpty()) {
+            val hasImageBytes = bytes != null && bytes.isNotEmpty()
+            if (hasImageBytes) {
                 try {
-                    localFile.writeBytes(bytes)
+                    localFile.writeBytes(bytes!!)
                     localFilePath = localFile.absolutePath
                     evidenceImageBytesCache[notificationId] = bytes
                 } catch (e: Throwable) {
                     android.util.Log.e("DexRepository", "Failed saving local evidence file", e)
                 }
-            } else {
-                // Generate authentic digital payment receipt image so screenshot is ALWAYS visible
-                try {
-                    val parsedAmt = com.example.util.ReceiptGenerator.parseAmountFromText(textContent)
-                    val parsedRef = com.example.util.ReceiptGenerator.parseRefFromText(textContent) ?: notificationId
-                    com.example.util.ReceiptGenerator.generateReceiptScreenshot(
-                        notificationId = notificationId,
-                        amount = parsedAmt,
-                        mpesaRef = parsedRef,
-                        senderPhone = null,
-                        uploadedBy = uploadedBy,
-                        textContent = textContent,
-                        outputFile = localFile
-                    )
-                    localFilePath = localFile.absolutePath
-                    if (localFile.exists()) {
-                        val genBytes = localFile.readBytes()
-                        evidenceImageBytesCache[notificationId] = genBytes
-                    }
-                } catch (e: Throwable) {
-                    android.util.Log.e("DexRepository", "Failed generating digital receipt file", e)
-                }
             }
 
             val now = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
             val evidenceType = when {
-                bytes != null && !textContent.isNullOrBlank() -> "IMAGE_AND_TEXT"
-                bytes != null -> "IMAGE"
-                else -> "TEXT_WITH_RECEIPT"
+                hasImageBytes && !textContent.isNullOrBlank() -> "IMAGE_AND_TEXT"
+                hasImageBytes -> "IMAGE"
+                else -> "TEXT"
             }
 
             val parsedAmt = com.example.util.ReceiptGenerator.parseAmountFromText(textContent)
@@ -798,7 +784,8 @@ class DexRepository(
                 uploaded_at = now,
                 status = "PENDING",
                 amount = parsedAmt,
-                mpesa_receipt = parsedRef
+                mpesa_receipt = parsedRef,
+                has_image = hasImageBytes
             )
 
             // Save to Room cache immediately
@@ -1398,44 +1385,6 @@ class DexRepository(
             MpesaPaymentResult.Timeout(init.notification_id)
         } catch (e: Throwable) {
             MpesaPaymentResult.Failed(e.message ?: "STK push execution failed")
-        }
-    }
-
-    suspend fun getEtimsSettings(): EtimsSettings = withContext(Dispatchers.IO) {
-        try {
-            val bearer = freshAdminBearer()
-            val resp = backendApi.getEtimsSettings(bearer = bearer)
-            if (resp.isSuccessful && resp.body() != null) {
-                return@withContext resp.body()!!
-            }
-        } catch (_: Throwable) {}
-        EtimsSettings(
-            traderTin = "P051234567Z",
-            branchId = "00",
-            deviceSerial = "DEX-ETIMS-01",
-            isActive = true,
-            environment = "Production"
-        )
-    }
-
-    suspend fun submitEtims(request: EtimsSubmitRequest): Result<EtimsSubmitResponse> = withContext(Dispatchers.IO) {
-        try {
-            val bearer = freshAdminBearer()
-            val resp = backendApi.submitEtims(bearer = bearer, request = request)
-            if (resp.isSuccessful && resp.body() != null) {
-                Result.success(resp.body()!!)
-            } else {
-                if (resp.code() == 401 && refreshSession()) {
-                    val retry = backendApi.submitEtims(bearer = freshAdminBearer(), request = request)
-                    if (retry.isSuccessful && retry.body() != null) {
-                        return@withContext Result.success(retry.body()!!)
-                    }
-                }
-                val err = extractErrorMessage(resp, "eTIMS registration failed")
-                Result.failure(Exception(err))
-            }
-        } catch (e: Throwable) {
-            Result.failure(e)
         }
     }
 }

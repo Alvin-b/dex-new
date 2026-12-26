@@ -43,6 +43,7 @@ import coil.request.ImageRequest
 import com.example.data.DexRepository
 import com.example.domain.*
 import com.example.ui.components.AppErrorBanner
+import com.example.ui.components.DexSearchBar
 import com.example.ui.theme.*
 import com.example.util.ErrorFormatter
 import kotlinx.coroutines.launch
@@ -59,6 +60,7 @@ fun PaymentEvidenceScreen(
 
     var activeTab by remember { mutableStateOf(0) } // 0: PENDING INBOX, 1: AUDIT LEDGER
     var evidenceType by remember { mutableStateOf("IMAGE") } // IMAGE vs SMS
+    var evidenceSearchQuery by remember { mutableStateOf("") }
 
     val realtimeNotifications by repository.paymentNotificationsFlow.collectAsStateWithLifecycle()
     val realtimePackages by repository.packagesFlow.collectAsStateWithLifecycle()
@@ -76,6 +78,7 @@ fun PaymentEvidenceScreen(
     }
 
     // Upload state
+    var showUploadComposer by remember { mutableStateOf(false) }
     var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
     var selectedImageBytes by remember { mutableStateOf<ByteArray?>(null) }
     var textContent by remember { mutableStateOf("") }
@@ -155,11 +158,12 @@ fun PaymentEvidenceScreen(
                         notifications = listOf(created) + notifications.filter { it.id != created.id }
                         justUploadedNotification = created
                     }
-                    Toast.makeText(context, "Payment evidence saved! Click Proceed to link.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Payment evidence saved! Tap Link Packages.", Toast.LENGTH_SHORT).show()
                     selectedImageUri = null
                     selectedImageBytes = null
                     textContent = ""
                     uploadErrorMessage = null
+                    showUploadComposer = false
                     loadData()
                 } else {
                     val err = result.exceptionOrNull()?.localizedMessage ?: "Please try again"
@@ -178,45 +182,45 @@ fun PaymentEvidenceScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.ReceiptLong, contentDescription = null, tint = DexOrange, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "Payment Evidence Center",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = DexTextPrimary
-                            )
-                        }
-                        Text(
-                            text = "Multi-Package Linking & Direct Public URL Verification",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = DexOrange
-                        )
-                    }
+                    Text(
+                        text = "Payments",
+                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                        color = DexTextPrimary
+                    )
                 },
                 actions = {
-                    Surface(
-                        color = Color(0xFF312E81),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.padding(end = 6.dp)
-                    ) {
-                        Text(
-                            text = "${session.role.name.take(3)}-${session.id.take(4)}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = Color(0xFFC7D2FE),
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-
                     IconButton(onClick = { loadData() }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = DexOrange)
+                        if (isLoading) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = DexOrange, strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = DexTextSecondary)
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = DexNavySurface,
+                    containerColor = DexNavyBackground,
                     titleContentColor = DexTextPrimary
                 )
+            )
+        },
+        floatingActionButton = {
+            ExtendedFloatingActionButton(
+                onClick = { showUploadComposer = !showUploadComposer },
+                containerColor = DexOrange,
+                contentColor = DexNavyBackground,
+                icon = {
+                    Icon(
+                        if (showUploadComposer) Icons.Default.Close else Icons.Default.Add,
+                        contentDescription = null
+                    )
+                },
+                text = {
+                    Text(
+                        if (showUploadComposer) "Close" else "Upload",
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                modifier = Modifier.testTag("toggle_upload_evidence_fab")
             )
         },
         containerColor = DexNavyBackground
@@ -227,86 +231,78 @@ fun PaymentEvidenceScreen(
         val auditList = remember(notifications) {
             notifications.filter { it.status.equals("LINKED", ignoreCase = true) }
         }
-        val displayedNotifications = if (activeTab == 0) pendingList else auditList
+        val tabNotifications = if (activeTab == 0) pendingList else auditList
+        val displayedNotifications = remember(tabNotifications, evidenceSearchQuery) {
+            if (evidenceSearchQuery.isBlank()) {
+                tabNotifications
+            } else {
+                val q = evidenceSearchQuery.trim().lowercase()
+                tabNotifications.filter { notif ->
+                    listOfNotNull(
+                        notif.notification_number,
+                        notif.mpesa_receipt,
+                        notif.sender_phone,
+                        notif.uploaded_by,
+                        notif.text_content,
+                        notif.note,
+                        notif.amount?.toInt()?.toString()
+                    ).any { it.lowercase().contains(q) } ||
+                    notif.linked_packages?.any { it.lowercase().contains(q) } == true
+                }
+            }
+        }
 
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(innerPadding),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 92.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // METRIC CARDS (PENDING INBOX vs AUDIT LEDGER)
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    MetricBox(
-                        title = "Pending Verification",
-                        count = "${pendingList.size}",
-                        accentColor = DexWarning,
-                        modifier = Modifier.weight(1f)
-                    )
-                    MetricBox(
-                        title = "Audit History (Linked)",
-                        count = "${auditList.size}",
-                        accentColor = DexSuccess,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
-            // TABS (PENDING INBOX vs AUDIT LEDGER)
+            // CLEAN SEGMENTED TABS (Pending vs Linked)
             item {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(DexNavySurface, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                        .background(DexNavyCard, RoundedCornerShape(12.dp))
+                        .padding(4.dp)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable { activeTab = 0 }
-                            .padding(vertical = 8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = "PENDING INBOX (${pendingList.size})",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                            color = if (activeTab == 0) DexOrange else DexTextSecondary
-                        )
-                        Spacer(Modifier.height(4.dp))
+                    val tabs = listOf(
+                        0 to "Pending (${pendingList.size})",
+                        1 to "Linked (${auditList.size})"
+                    )
+                    tabs.forEach { (idx, label) ->
+                        val selected = activeTab == idx
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth(0.8f)
-                                .height(2.5.dp)
-                                .background(if (activeTab == 0) DexOrange else Color.Transparent)
-                        )
-                    }
-
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable { activeTab = 1 }
-                            .padding(vertical = 8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = "AUDIT LEDGER (${auditList.size})",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                            color = if (activeTab == 1) DexOrange else DexTextSecondary
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(0.8f)
-                                .height(2.5.dp)
-                                .background(if (activeTab == 1) DexOrange else Color.Transparent)
-                        )
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (selected) DexOrangePill else Color.Transparent)
+                                .clickable { activeTab = idx }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                color = if (selected) DexOrangeLight else DexTextSecondary
+                            )
+                        }
                     }
                 }
+            }
+
+            // SEARCH BAR RIGHT UNDER TABS
+            item {
+                DexSearchBar(
+                    query = evidenceSearchQuery,
+                    onQueryChange = { evidenceSearchQuery = it },
+                    placeholder = "Search receipt #, M-Pesa ref, phone...",
+                    inputTestTag = "payment_evidence_search_input"
+                )
             }
 
             // Upload error banner
@@ -359,25 +355,25 @@ fun PaymentEvidenceScreen(
                                     containerColor = DexOrange,
                                     contentColor = DexNavyBackground
                                 ),
-                                shape = RoundedCornerShape(8.dp),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
                             ) {
-                                Text("PROCEED", fontWeight = FontWeight.Bold)
-                                Spacer(Modifier.width(4.dp))
-                                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Link Packages", fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
             }
 
-            // UPLOAD PAYMENT EVIDENCE CARD
-            item {
+            // COLLAPSIBLE UPLOAD PAYMENT EVIDENCE CARD
+            if (showUploadComposer) item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = DexNavySurface),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, DexNavyBorder)
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, DexOrange.copy(alpha = 0.4f))
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Row(
@@ -448,7 +444,11 @@ fun PaymentEvidenceScreen(
                             }
 
                             Button(
-                                onClick = { evidenceType = "SMS" },
+                                onClick = {
+                                    evidenceType = "SMS"
+                                    selectedImageUri = null
+                                    selectedImageBytes = null
+                                },
                                 modifier = Modifier.weight(1f),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = if (evidenceType == "SMS") DexOrange else DexNavyCard,
@@ -464,11 +464,12 @@ fun PaymentEvidenceScreen(
 
                         Spacer(Modifier.height(14.dp))
 
-                        Text(
-                            text = "RECEIPT SCREENSHOT / IMAGE",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = DexTextSecondary
-                        )
+                        if (evidenceType == "IMAGE") {
+                            Text(
+                                text = "RECEIPT SCREENSHOT / IMAGE",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = DexTextSecondary
+                            )
                         Spacer(Modifier.height(6.dp))
 
                         Surface(
@@ -548,19 +549,25 @@ fun PaymentEvidenceScreen(
                                     },
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
-                                        .padding(6.dp)
-                                        .background(DexNavyBackground.copy(alpha = 0.8f), CircleShape)
-                                        .size(28.dp)
+                                        .padding(4.dp)
                                 ) {
-                                    Icon(Icons.Default.Close, contentDescription = "Remove", tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .background(DexNavyBackground.copy(alpha = 0.85f), CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Default.Close, contentDescription = "Remove", tint = Color.White, modifier = Modifier.size(16.dp))
+                                    }
                                 }
                             }
                         }
 
-                        Spacer(Modifier.height(14.dp))
+                            Spacer(Modifier.height(14.dp))
+                        }
 
                         Text(
-                            text = "PAYMENT REFERENCE / SMS MEMO",
+                            text = if (evidenceType == "SMS") "PAYMENT SMS / TEXT EVIDENCE" else "OPTIONAL REFERENCE / MEMO",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                             color = DexTextSecondary
                         )
@@ -829,13 +836,18 @@ fun PaymentEvidenceScreen(
                                 CircularProgressIndicator(color = DexOrange, strokeWidth = 2.dp, modifier = Modifier.size(32.dp))
                             } else if (state is AsyncImagePainter.State.Error) {
                                 val notifMatch = notifications.find { it.id == url || it.image_url == url }
-                                if (notifMatch != null) {
-                                    NoImageAttachedCard(notif = notifMatch)
+                                if (notifMatch != null && !notifMatch.text_content.isNullOrBlank()) {
+                                    Text(
+                                        text = notifMatch.text_content,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = DexTextPrimary,
+                                        modifier = Modifier.padding(20.dp)
+                                    )
                                 } else {
                                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(16.dp)) {
                                         Icon(Icons.Default.ImageNotSupported, contentDescription = null, tint = DexTextMuted, modifier = Modifier.size(48.dp))
                                         Spacer(Modifier.height(8.dp))
-                                        Text("No image attached", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold), color = DexTextMuted)
+                                        Text("Unable to load receipt image", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold), color = DexTextMuted)
                                     }
                                 }
                             } else {
@@ -933,18 +945,15 @@ fun PaymentNotificationCard(
                     }
 
                     if (onDelete != null) {
-                        Spacer(Modifier.width(4.dp))
                         IconButton(
                             onClick = onDelete,
-                            modifier = Modifier
-                                .size(28.dp)
-                                .testTag("delete_notif_btn_${notif.id}")
+                            modifier = Modifier.testTag("delete_notif_btn_${notif.id}")
                         ) {
                             Icon(
                                 Icons.Default.DeleteOutline,
                                 contentDescription = "Delete payment evidence",
                                 tint = DexTextMuted,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
@@ -953,13 +962,17 @@ fun PaymentNotificationCard(
 
             Spacer(Modifier.height(8.dp))
 
-            val hasImage = (notif.has_image == true || notif.displayHasImage) &&
-                    (resolvedUrl != null || repository.getEvidenceImageBytes(notif.id) != null)
+            val textBody = notif.text_content?.takeIf { it.isNotBlank() } ?: notif.note?.takeIf { it.isNotBlank() }
+            val hasText = textBody != null
+            val localBytes = remember(notif.id) { repository.getEvidenceImageBytes(notif.id) }
+            val cardImageModel: Any? = localBytes ?: resolvedUrl
+            val hasImageToShow = cardImageModel != null &&
+                (notif.has_image == true || notif.displayHasImage || localBytes != null)
+            var imageLoadFailed by remember(notif.id, cardImageModel) { mutableStateOf(false) }
 
-            val cardImageModel: Any? = repository.getEvidenceImageBytes(notif.id) ?: resolvedUrl
-
-            // Evidence screenshot / receipt image: direct high-priority rendering
-            if (hasImage && cardImageModel != null) {
+            // Only render image preview when an image actually exists and hasn't failed to load.
+            // Text-only evidence must NOT show "No image attached".
+            if (hasImageToShow && cardImageModel != null && !imageLoadFailed) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -988,9 +1001,9 @@ fun PaymentNotificationCard(
                             }
                             is AsyncImagePainter.State.Error -> {
                                 LaunchedEffect(state) {
+                                    imageLoadFailed = true
                                     reloadUrl()
                                 }
-                                NoImageAttachedCard(notif = notif)
                             }
                             else -> {
                                 SubcomposeAsyncImageContent(
@@ -1023,13 +1036,23 @@ fun PaymentNotificationCard(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-            } else {
+            } else if (isFetchingUrl) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(64.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(color = DexOrange, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                }
+                Spacer(Modifier.height(8.dp))
+            } else if (!hasText) {
                 NoImageAttachedCard(notif = notif)
                 Spacer(Modifier.height(10.dp))
             }
 
             // UPLOADED TEXT / SMS EVIDENCE CONTAINER (High visibility)
-            if (!notif.text_content.isNullOrBlank()) {
+            if (textBody != null) {
                 Surface(
                     color = DexNavySurfaceVariant,
                     shape = RoundedCornerShape(8.dp),
@@ -1061,24 +1084,23 @@ fun PaymentNotificationCard(
                             IconButton(
                                 onClick = {
                                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                                    val clip = android.content.ClipData.newPlainText("Payment Text", notif.text_content)
+                                    val clip = android.content.ClipData.newPlainText("Payment Text", textBody)
                                     clipboard.setPrimaryClip(clip)
                                     Toast.makeText(context, "Payment text copied", Toast.LENGTH_SHORT).show()
-                                },
-                                modifier = Modifier.size(24.dp)
+                                }
                             ) {
                                 Icon(
                                     Icons.Default.ContentCopy,
                                     contentDescription = "Copy Text",
                                     tint = DexTextMuted,
-                                    modifier = Modifier.size(14.dp)
+                                    modifier = Modifier.size(16.dp)
                                 )
                             }
                         }
 
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = notif.text_content,
+                            text = textBody,
                             style = MaterialTheme.typography.bodySmall,
                             color = DexTextPrimary
                         )
@@ -1177,8 +1199,15 @@ fun PaymentNotificationCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val showImageBadge = hasImageToShow && !imageLoadFailed
+                val typeLabel = when {
+                    showImageBadge && hasText -> "Image + Text"
+                    showImageBadge -> "Receipt Image"
+                    hasText -> "Text / SMS"
+                    else -> notif.evidence_type?.replace("_", " ") ?: "Evidence"
+                }
                 Text(
-                    text = "By ${notif.uploaded_by ?: "Staff"} • ${notif.evidence_type ?: "EVIDENCE"}",
+                    text = "By ${notif.uploaded_by ?: "Staff"} • $typeLabel",
                     style = MaterialTheme.typography.labelSmall,
                     color = DexTextMuted
                 )
@@ -1190,21 +1219,22 @@ fun PaymentNotificationCard(
                             containerColor = DexOrange,
                             contentColor = DexNavyBackground
                         ),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier.testTag("link_to_packages_button_${notif.id}")
                     ) {
-                        Text(
-                            text = "PROCEED",
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.5.sp
-                            )
-                        )
-                        Spacer(Modifier.width(6.dp))
                         Icon(
-                            Icons.AutoMirrored.Filled.ArrowForward,
+                            Icons.Default.Link,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Link to Packages",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.3.sp
+                            )
                         )
                     }
                 }
@@ -1326,27 +1356,12 @@ fun MultiSelectLinkDialog(
                     .heightIn(max = 420.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Search bar with clear button
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search tracking #, consignee, phone...", color = DexTextMuted, style = MaterialTheme.typography.bodySmall) },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = DexOrange, modifier = Modifier.size(18.dp)) },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(Icons.Default.Close, contentDescription = "Clear", tint = DexTextSecondary, modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = DexOrange,
-                        unfocusedBorderColor = DexNavyBorder,
-                        focusedTextColor = DexTextPrimary,
-                        unfocusedTextColor = DexTextPrimary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
+                // Sleek search bar with clear button
+                DexSearchBar(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    placeholder = "Search tracking #, consignee, phone...",
+                    inputTestTag = "multi_link_search_input"
                 )
 
                 // Allocation summary row

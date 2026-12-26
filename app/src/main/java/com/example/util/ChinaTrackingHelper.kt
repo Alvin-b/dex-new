@@ -2,15 +2,14 @@ package com.example.util
 
 import com.example.domain.CargoPackage
 import com.example.domain.TrackingEvent
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
 data class ChinaCarrierInfo(
     val code: String,
     val nameEn: String,
     val nameZh: String,
-    val domesticType: String, // e.g. "China Domestic Express", "International Air Freight", "Direct Waybill"
+    val domesticType: String,
     val defaultOriginHub: String,
     val directTrackingUrl: String,
     val directCarrierName: String
@@ -32,310 +31,262 @@ data class ChinaTrackingTimeline(
 
 object ChinaTrackingHelper {
 
+    private fun encode(value: String): String = try {
+        URLEncoder.encode(value.trim(), StandardCharsets.UTF_8.name())
+    } catch (_: Throwable) {
+        value.trim()
+    }
+
     fun detectChinaCarrier(input: String): ChinaCarrierInfo {
-        val num = input.trim().uppercase()
+        val raw = input.trim()
+        val num = raw.uppercase()
+        val encoded = encode(raw)
 
         return when {
-            // SF Express (顺丰速运)
-            num.startsWith("SF") || (num.length in 12..15 && num.startsWith("SF", ignoreCase = true)) -> {
+            num.startsWith("SF") -> {
                 ChinaCarrierInfo(
                     code = "SF",
                     nameEn = "SF Express",
                     nameZh = "顺丰速运",
-                    domesticType = "China Domestic Express & International",
-                    defaultOriginHub = "Shenzhen / Guangzhou Hub (深圳/广州仓)",
-                    directTrackingUrl = "https://www.sf-international.com/",
+                    domesticType = "China Domestic & International Express",
+                    defaultOriginHub = "Shenzhen / Guangzhou Hub",
+                    directTrackingUrl = "https://www.sf-international.com/en/support/querySupport/waybill#search/$encoded",
                     directCarrierName = "SF Express"
                 )
             }
-            // Cainiao / AliExpress (菜鸟网络)
             num.startsWith("LP") || num.startsWith("CN") || num.contains("CAINIAO") -> {
                 ChinaCarrierInfo(
                     code = "CAINIAO",
                     nameEn = "Cainiao Global",
                     nameZh = "菜鸟国际物流",
                     domesticType = "Alibaba Cross-Border Logistics",
-                    defaultOriginHub = "Yiwu / Hangzhou Consolidation Hub (义乌/杭州集运仓)",
-                    directTrackingUrl = "https://global.cainiao.com/newDetail.html?mailNoList=${input.trim()}",
+                    defaultOriginHub = "Yiwu / Hangzhou Hub",
+                    directTrackingUrl = "https://global.cainiao.com/newDetail.html?mailNoList=$encoded",
                     directCarrierName = "Cainiao Global"
                 )
             }
-            // ZTO Express (中通快递)
             num.startsWith("78") || num.startsWith("73") || num.startsWith("75") || num.startsWith("ZTO") -> {
                 ChinaCarrierInfo(
                     code = "ZTO",
                     nameEn = "ZTO Express",
                     nameZh = "中通快递",
                     domesticType = "China Domestic Express",
-                    defaultOriginHub = "Guangzhou Baiyun Distribution Center (广州白云分拨中心)",
-                    directTrackingUrl = "https://m.kuaidi100.com/result.jsp?nu=${input.trim()}",
+                    defaultOriginHub = "Guangzhou Baiyun Hub",
+                    directTrackingUrl = "https://m.kuaidi100.com/result.jsp?nu=$encoded",
                     directCarrierName = "Kuaidi100 / ZTO"
                 )
             }
-            // YTO Express (圆通速递)
             num.startsWith("YT") || num.startsWith("80") || num.startsWith("88") || num.startsWith("YTO") -> {
                 ChinaCarrierInfo(
                     code = "YTO",
                     nameEn = "YTO Express",
                     nameZh = "圆通速递",
                     domesticType = "China Domestic Express",
-                    defaultOriginHub = "Shanghai / Yiwu Transit Hub (上海/义乌中转仓)",
-                    directTrackingUrl = "https://m.kuaidi100.com/result.jsp?nu=${input.trim()}",
+                    defaultOriginHub = "Shanghai / Yiwu Hub",
+                    directTrackingUrl = "https://m.kuaidi100.com/result.jsp?nu=$encoded",
                     directCarrierName = "Kuaidi100 / YTO"
                 )
             }
-            // STO Express (申通快递)
             num.startsWith("77") || num.startsWith("STO") -> {
                 ChinaCarrierInfo(
                     code = "STO",
                     nameEn = "STO Express",
                     nameZh = "申通快递",
                     domesticType = "China Domestic Express",
-                    defaultOriginHub = "Hangzhou Hub (杭州集运分拨仓)",
-                    directTrackingUrl = "https://m.kuaidi100.com/result.jsp?nu=${input.trim()}",
+                    defaultOriginHub = "Hangzhou Hub",
+                    directTrackingUrl = "https://m.kuaidi100.com/result.jsp?nu=$encoded",
                     directCarrierName = "Kuaidi100 / STO"
                 )
             }
-            // Yunda Express (韵达快递)
             num.startsWith("43") || num.startsWith("31") || num.startsWith("12") || num.startsWith("YD") -> {
                 ChinaCarrierInfo(
                     code = "YUNDA",
                     nameEn = "Yunda Express",
                     nameZh = "韵达速递",
                     domesticType = "China Domestic Express",
-                    defaultOriginHub = "Guangdong Transit Hub (广东分拨仓)",
-                    directTrackingUrl = "https://m.kuaidi100.com/result.jsp?nu=${input.trim()}",
+                    defaultOriginHub = "Guangdong Transit Hub",
+                    directTrackingUrl = "https://m.kuaidi100.com/result.jsp?nu=$encoded",
                     directCarrierName = "Kuaidi100 / Yunda"
                 )
             }
-            // J&T Express (极兔速递)
             num.startsWith("JT") || num.startsWith("66") -> {
                 ChinaCarrierInfo(
                     code = "JT",
                     nameEn = "J&T Express",
                     nameZh = "极兔速递",
-                    domesticType = "Southeast Asia & China Express",
-                    defaultOriginHub = "Guangzhou South Hub (广州集运仓)",
-                    directTrackingUrl = "https://m.kuaidi100.com/result.jsp?nu=${input.trim()}",
+                    domesticType = "China & International Express",
+                    defaultOriginHub = "Guangzhou South Hub",
+                    directTrackingUrl = "https://m.kuaidi100.com/result.jsp?nu=$encoded",
                     directCarrierName = "Kuaidi100 / J&T"
                 )
             }
-            // China Post / EMS (中国邮政 EMS)
-            (num.startsWith("EA") || num.startsWith("CP") || num.startsWith("RR") || num.endsWith("CN")) -> {
+            num.startsWith("EA") || num.startsWith("CP") || num.startsWith("RR") || num.endsWith("CN") -> {
                 ChinaCarrierInfo(
                     code = "EMS",
                     nameEn = "China Post / EMS",
                     nameZh = "中国邮政速递",
                     domesticType = "China Postal Cross-Border",
-                    defaultOriginHub = "Beijing / Guangzhou International Mail Exchange (国际邮件互换局)",
-                    directTrackingUrl = "https://t.17track.net/en#nums=${input.trim()}",
-                    directCarrierName = "China Post / 17TRACK"
+                    defaultOriginHub = "Guangzhou / Beijing Exchange",
+                    directTrackingUrl = "https://t.17track.net/en#nums=$encoded",
+                    directCarrierName = "17TRACK / EMS"
                 )
             }
-            // JD Logistics (京东物流)
             num.startsWith("JD") -> {
                 ChinaCarrierInfo(
                     code = "JD",
                     nameEn = "JD Logistics",
                     nameZh = "京东物流",
-                    domesticType = "JD Premium Logistics",
-                    defaultOriginHub = "Guangzhou Asia No.1 Logistics Park (广州亚洲一号仓)",
-                    directTrackingUrl = "https://m.kuaidi100.com/result.jsp?nu=${input.trim()}",
-                    directCarrierName = "JD Logistics"
+                    domesticType = "JD Express Logistics",
+                    defaultOriginHub = "Guangzhou Hub",
+                    directTrackingUrl = "https://m.kuaidi100.com/result.jsp?nu=$encoded",
+                    directCarrierName = "Kuaidi100 / JD"
                 )
             }
-            // DEX Airway Bill or AFA Cargo (e.g. 1260707534987 or DEX-...)
-            num.startsWith("DEX") || num.length == 13 || num.startsWith("AFA") -> {
+            num.startsWith("DEX") || num.startsWith("DX-") || num.startsWith("AFA") || num.length == 13 -> {
                 ChinaCarrierInfo(
                     code = "DEX_CHINA",
-                    nameEn = "DEX China Air Express",
-                    nameZh = "DEX 中国空运专线",
-                    domesticType = "Direct China-Kenya Air Freight (HKG/CAN ➔ NBO)",
-                    defaultOriginHub = "Hong Kong Air Terminal / Guangzhou Baiyun Hub (香港货运站/广州仓)",
-                    directTrackingUrl = "https://t.17track.net/en#nums=${input.trim()}",
-                    directCarrierName = "DEX China Freight"
+                    nameEn = "DEX China Freight",
+                    nameZh = "DEX 中国专线",
+                    domesticType = "China–Kenya Freight Line",
+                    defaultOriginHub = "Guangzhou / HKG Hub",
+                    directTrackingUrl = "https://t.17track.net/en#nums=$encoded",
+                    directCarrierName = "17TRACK"
                 )
             }
             else -> {
                 ChinaCarrierInfo(
                     code = "INTERNATIONAL",
-                    nameEn = "China Multi-Carrier Logistics",
-                    nameZh = "中国综合跨国货运",
-                    domesticType = "Consolidated Cross-Border Line",
-                    defaultOriginHub = "China Logistics Hub (中国集运枢纽)",
-                    directTrackingUrl = "https://t.17track.net/en#nums=${input.trim()}",
+                    nameEn = "Global Multi-Carrier",
+                    nameZh = "综合跨国货运",
+                    domesticType = "Cross-Border Cargo",
+                    defaultOriginHub = "Origin Hub",
+                    directTrackingUrl = "https://t.17track.net/en#nums=$encoded",
                     directCarrierName = "17TRACK"
                 )
             }
         }
     }
 
+    fun defaultManualLookups(trackingNumber: String): Map<String, String> {
+        val encoded = encode(trackingNumber)
+        return mapOf(
+            "17track" to "https://t.17track.net/en#nums=$encoded",
+            "parcelsapp" to "https://parcelsapp.com/en/tracking/$encoded"
+        )
+    }
+
+    /**
+     * Builds tracking info strictly from real DEX database records.
+     * Never invents fake carrier scan events or hardcoded flight/vessel numbers.
+     */
     fun buildChinaTimeline(
         trackingNumber: String,
         localPkg: CargoPackage?
     ): ChinaTrackingTimeline {
         val carrier = detectChinaCarrier(trackingNumber)
-        val origin = localPkg?.origin ?: when (carrier.code) {
-            "CAINIAO" -> "Yiwu Hub (义乌仓)"
-            "SF" -> "Shenzhen Hub (深圳仓)"
-            "DEX_CHINA" -> "Hong Kong Hub (HKG)"
-            else -> "Guangzhou Hub (广州仓)"
-        }
-        val destination = localPkg?.effectiveDestination ?: "Nairobi (NBO)"
-
-        val events = mutableListOf<TrackingEvent>()
-        val currentStep: Int
-        val stepTitle: String
-        val statusBadge: String
-        val flightDetails: String
-        val alreadyInKenyaSystem: Boolean
-        val systemNotice: String
-        val nowFormatted = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+        val origin = localPkg?.origin?.takeIf { it.isNotBlank() } ?: carrier.defaultOriginHub
+        val destination = localPkg?.effectiveDestination ?: "Nairobi, KE"
 
         if (localPkg != null) {
-            alreadyInKenyaSystem = true
-            currentStep = 5
-            val isSea = localPkg.mode.contains("sea", ignoreCase = true) || localPkg.category == "sea"
-            val transportType = if (isSea) "Sea Container Vessel" else "Air Cargo Flight"
-            val flightNumber = if (isSea) "COSCO GUANGZHOU V.084E" else "KQ881 (CAN ➔ NBO Freighter)"
+            val events = mutableListOf<TrackingEvent>()
+            val statusLower = localPkg.status.lowercase().trim()
+            val isCollected = statusLower in listOf("collected", "released")
+            val isCleared = isCollected || localPkg.isPaid
 
-            when {
-                localPkg.status.lowercase() in listOf("collected", "released") -> {
-                    stepTitle = "Delivered & Collected at Kenya Counter"
-                    statusBadge = "COLLECTED"
-                    flightDetails = "$flightNumber • Arrived & Released"
-                    systemNotice = "⚠️ This package is already collected by client (${localPkg.consignee ?: "Consignee"}) at our Kenya warehouse. No China tracking required."
-
-                    events.add(
-                        TrackingEvent(
-                            time = localPkg.collected_at ?: nowFormatted,
-                            status = "Cargo collected by client (${localPkg.consignee ?: "Consignee"})",
-                            location = "Nairobi Counter Hub, Kivi Milimani",
-                            source = "DEX Counter (肯尼亚柜台)"
-                        )
+            if (!localPkg.collected_at.isNullOrBlank()) {
+                events.add(
+                    TrackingEvent(
+                        time = localPkg.collected_at,
+                        status = "Collected / released to ${localPkg.consignee.ifBlank { "consignee" }}",
+                        location = destination,
+                        source = "DEX Warehouse"
                     )
-                    events.add(
-                        TrackingEvent(
-                            time = localPkg.cleared_at ?: "Previous Step",
-                            status = "Kenya Customs clearance complete (KRA Clean Release)",
-                            location = "Jomo Kenyatta Airport (JKIA) Transit Bond",
-                            source = "Customs KRA (肯尼亚海关放行)"
-                        )
-                    )
-                }
-                else -> {
-                    stepTitle = "Already Arrived in Kenya Warehouse"
-                    statusBadge = "ARRIVED IN KENYA"
-                    flightDetails = "$flightNumber • At Nairobi Warehouse"
-                    systemNotice = "⚠️ This package is ALREADY received & registered in our Kenya warehouse for ${localPkg.consignee ?: "Client"}. Inbound China tracking is only for packages not yet in our system."
-
-                    events.add(
-                        TrackingEvent(
-                            time = localPkg.registered_at ?: nowFormatted,
-                            status = "Received & barcoded at Kenya Warehouse for ${localPkg.consignee ?: "Client"} (${localPkg.weight ?: 1.0} KG)",
-                            location = "Nairobi Operations Hub (Kivi Milimani)",
-                            source = "Kenya Warehouse (肯尼亚仓库已到货)"
-                        )
-                    )
-                    events.add(
-                        TrackingEvent(
-                            time = localPkg.imported_at ?: "Flight Landed",
-                            status = "Arrived at Nairobi JKIA via $flightNumber",
-                            location = "JKIA Cargo Terminal, Nairobi",
-                            source = "DEX Air Operations"
-                        )
-                    )
-                }
+                )
             }
-        } else {
-            // NOT in local system: This is an Inbound China Shipment!
-            alreadyInKenyaSystem = false
+            if (!localPkg.paid_at.isNullOrBlank()) {
+                val refPart = localPkg.payment_ref?.takeIf { it.isNotBlank() }?.let { " (Ref: $it)" }.orEmpty()
+                events.add(
+                    TrackingEvent(
+                        time = localPkg.paid_at,
+                        status = "Payment verified$refPart",
+                        location = destination,
+                        source = "DEX Finance"
+                    )
+                )
+            } else if (!localPkg.cleared_at.isNullOrBlank()) {
+                events.add(
+                    TrackingEvent(
+                        time = localPkg.cleared_at,
+                        status = "Cleared for release",
+                        location = destination,
+                        source = "DEX Operations"
+                    )
+                )
+            }
+            if (!localPkg.registered_at.isNullOrBlank()) {
+                val weightText = localPkg.weight?.takeIf { it > 0 }?.let { " ($it kg)" }.orEmpty()
+                events.add(
+                    TrackingEvent(
+                        time = localPkg.registered_at,
+                        status = "Registered in DEX warehouse for ${localPkg.consignee.ifBlank { "client" }}$weightText",
+                        location = destination,
+                        source = "DEX Warehouse"
+                    )
+                )
+            } else if (!localPkg.imported_at.isNullOrBlank()) {
+                events.add(
+                    TrackingEvent(
+                        time = localPkg.imported_at,
+                        status = "Imported into DEX cargo manifest",
+                        location = destination,
+                        source = "DEX Operations"
+                    )
+                )
+            }
 
-            if (carrier.code == "DEX_CHINA" || carrier.code == "EMS") {
-                currentStep = 4
-                stepTitle = "Export Cleared • En Route to Kenya"
-                statusBadge = "ON THE WAY TO KENYA"
-                flightDetails = "KQ881 Direct Cargo (HKG/CAN ➔ NBO) • In Flight"
-                systemNotice = "Inbound China Shipment: Export cleared and currently en route to Kenya. Not yet arrived or registered at Kenya warehouse counter."
-
-                events.add(
-                    TrackingEvent(
-                        time = nowFormatted,
-                        status = "Cargo in transit on international flight to Nairobi (JKIA)",
-                        location = "International Airway Space (HKG/CAN ➔ NBO)",
-                        source = "Airline Telematics (国际航班执飞中)"
-                    )
-                )
-                events.add(
-                    TrackingEvent(
-                        time = "Export Customs",
-                        status = "China Export Customs cleared (中国海关报关放行) - Air pallet loaded",
-                        location = "$origin Air Freight Hub",
-                        source = "Customs Declaration (报关放行)"
-                    )
-                )
-                events.add(
-                    TrackingEvent(
-                        time = "Hub Consolidation",
-                        status = "Consolidated & measured at DEX China Hub ($origin)",
-                        location = origin,
-                        source = "DEX China Warehouse (中国仓入库)"
-                    )
-                )
-                events.add(
-                    TrackingEvent(
-                        time = "Dispatched",
-                        status = "Shipment dispatched by supplier in China. Waybill: $trackingNumber",
-                        location = "China Origin Hub",
-                        source = "China Express Network (中国境内收寄)"
-                    )
-                )
+            val currentStep = when {
+                isCollected -> 5
+                isCleared -> 5
+                else -> 5
+            }
+            val statusBadge = when {
+                isCollected -> "RELEASED"
+                localPkg.isPaid -> "PAID"
+                else -> "AT WAREHOUSE"
+            }
+            val notice = if (localPkg.isPaid) {
+                "This package is in DEX warehouse inventory and marked Paid."
             } else {
-                // Domestic courier in China (SF, Cainiao, ZTO, YTO, STO, Yunda, J&T, JD)
-                currentStep = 2
-                stepTitle = "Supplier Dispatched • In Transit to DEX China Warehouse"
-                statusBadge = "IN TRANSIT IN CHINA"
-                flightDetails = "Destination: DEX China Hub (${carrier.defaultOriginHub})"
-                systemNotice = "Inbound China Shipment: Dispatched by supplier via ${carrier.nameZh} (${carrier.nameEn}). Currently moving across China to our consolidation warehouse. Not yet arrived in Kenya."
-
-                events.add(
-                    TrackingEvent(
-                        time = nowFormatted,
-                        status = "In transit with ${carrier.nameZh} (${carrier.nameEn}) towards DEX China Warehouse (${carrier.defaultOriginHub})",
-                        location = carrier.defaultOriginHub,
-                        source = "${carrier.directCarrierName} (国内转运中)"
-                    )
-                )
-                events.add(
-                    TrackingEvent(
-                        time = "Sorting Center",
-                        status = "Processed at regional consolidation & transfer facility",
-                        location = "China Transit Center",
-                        source = "${carrier.nameEn} Dispatch"
-                    )
-                )
-                events.add(
-                    TrackingEvent(
-                        time = "Supplier Handover",
-                        status = "Package collected by ${carrier.nameZh} from vendor/supplier in China. Waybill: $trackingNumber",
-                        location = "Vendor Dispatch Location",
-                        source = "Supplier Pickup (厂家/商家发货)"
-                    )
-                )
+                "This package is registered in DEX warehouse inventory and awaiting payment/release."
             }
+
+            return ChinaTrackingTimeline(
+                carrier = carrier,
+                originCity = origin,
+                destinationCity = destination,
+                currentStep = currentStep,
+                stepTitle = if (localPkg.isPaid) "Paid at Kenya Warehouse" else "Arrived at Kenya Warehouse",
+                statusBadge = statusBadge,
+                events = events,
+                flightDetails = localPkg.mode.ifBlank { null },
+                alreadyInKenyaSystem = true,
+                systemNotice = notice
+            )
         }
 
+        // Not found in DEX warehouse yet — do NOT fabricate fake scan events.
         return ChinaTrackingTimeline(
             carrier = carrier,
             originCity = origin,
             destinationCity = destination,
-            currentStep = currentStep,
-            stepTitle = stepTitle,
-            statusBadge = statusBadge,
-            events = events,
-            flightDetails = flightDetails,
-            alreadyInKenyaSystem = alreadyInKenyaSystem,
-            systemNotice = systemNotice
+            currentStep = 1,
+            stepTitle = "Not Yet in DEX Warehouse",
+            statusBadge = "INBOUND / UNREGISTERED",
+            events = emptyList(),
+            flightDetails = null,
+            alreadyInKenyaSystem = false,
+            systemNotice = "This tracking number is not yet registered in the DEX warehouse. Use the live carrier trackers below to view courier scans."
         )
     }
 }
+

@@ -18,9 +18,6 @@ enum class UserRole(val displayName: String) {
             ADMIN, FINANCE_MANAGER -> 0.0
         }
 
-    val canImportManifest: Boolean
-        get() = true
-
     val canTrackPackage: Boolean
         get() = this != FINANCE_MANAGER
 

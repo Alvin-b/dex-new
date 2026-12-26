@@ -11,17 +11,9 @@ interface BackendApi {
 
     @GET("api/public/track")
     suspend fun trackPackage(
+        @Header("Authorization") bearer: String? = null,
         @Query("number") trackingNumber: String
     ): Response<TrackingResponse>
-
-    @Multipart
-    @POST("api/public/import-manifest")
-    suspend fun importManifest(
-        @Header("Authorization") bearer: String? = null,
-        @Part file: MultipartBody.Part,
-        @Part("category") category: RequestBody,
-        @Part("commit") commit: RequestBody
-    ): Response<ManifestImportResponse>
 
     @GET("api/public/payment-evidence")
     suspend fun getPaymentEvidence(
@@ -75,21 +67,4 @@ interface BackendApi {
         @Header("Authorization") bearer: String? = null,
         @Body request: StkPushRequest
     ): Response<StkPushResponse>
-
-    @GET("api/public/finance/etims-settings")
-    suspend fun getEtimsSettings(
-        @Header("Authorization") bearer: String? = null
-    ): Response<EtimsSettings>
-
-    @PUT("api/public/finance/etims-settings")
-    suspend fun updateEtimsSettings(
-        @Header("Authorization") bearer: String? = null,
-        @Body settings: EtimsSettings
-    ): Response<EtimsSettings>
-
-    @POST("api/public/finance/submit-etims")
-    suspend fun submitEtims(
-        @Header("Authorization") bearer: String? = null,
-        @Body request: EtimsSubmitRequest
-    ): Response<EtimsSubmitResponse>
 }

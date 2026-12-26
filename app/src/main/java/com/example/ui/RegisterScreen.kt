@@ -2,7 +2,6 @@ package com.example.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -31,7 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +43,7 @@ import coil.compose.AsyncImage
 import com.example.data.DexRepository
 import com.example.domain.CargoPackage
 import com.example.domain.UserSession
+import com.example.ui.components.CameraXScannerDialog
 import com.example.ui.theme.*
 import com.example.util.ErrorFormatter
 import com.example.util.PackageStickerOcrEngine
@@ -84,9 +84,11 @@ fun RegisterScreen(
 
     // OCR Scanning State
     var isOcrProcessing by remember { mutableStateOf(false) }
-    var capturedBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var showCameraScanner by remember { mutableStateOf(false) }
     var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
     var ocrResult by remember { mutableStateOf<StickerOcrResult?>(null) }
+    var ocrErrorMessage by remember { mutableStateOf<String?>(null) }
+    var showRawText by remember { mutableStateOf(false) }
     var registeredSuccessPackage by remember { mutableStateOf<CargoPackage?>(null) }
     var hasExtractedDetails by remember { mutableStateOf(false) }
 
@@ -105,45 +107,63 @@ fun RegisterScreen(
         freightMode = "Air Freight"
         cargoCategory = "general"
         ocrResult = null
-        capturedBitmap = null
+        ocrErrorMessage = null
+        showRawText = false
+        showCameraScanner = false
         selectedImageUri = null
         registeredSuccessPackage = null
         hasExtractedDetails = false
     }
 
-    // Function to apply OCR extraction to fields for user review and editing
+    // Apply only truly extracted OCR fields; show honest feedback when unreadable
     fun onStickerExtracted(result: StickerOcrResult) {
         ocrResult = result
-        hasExtractedDetails = true
         registeredSuccessPackage = null
+        showRawText = false
 
-        val track = result.trackingNumber ?: ""
-        val name = result.consigneeName ?: ""
-        val ph = result.phone ?: ""
-        val wt = result.weightKg ?: 1.0
-        val vol = result.cbm ?: 0.02
-        val pcs = result.pieces ?: 1
-        val cost = result.estimatedCostKes ?: (wt * 1100.0).coerceAtLeast(1500.0)
-        val desc = result.description ?: "General Cargo"
-        val orig = result.origin
-        val dest = result.destination
-        val modeStr = result.freightMode
+        if (!result.errorMessage.isNullOrBlank()) {
+            hasExtractedDetails = false
+            ocrErrorMessage = result.errorMessage
+            Toast.makeText(context, result.errorMessage, Toast.LENGTH_LONG).show()
+            return
+        }
 
-        trackingNumber = track
-        consigneeName = name
-        phone = ph
-        weightKg = wt.toString()
-        cbm = vol.toString()
-        pieces = pcs.toString()
-        costKes = cost.toInt().toString()
-        description = desc
-        originHub = orig
-        destinationCity = dest
-        freightMode = modeStr
-        cargoCategory = if (modeStr.contains("Sea", ignoreCase = true)) "sea" else "general"
+        if (result.rawText.isBlank()) {
+            hasExtractedDetails = false
+            ocrErrorMessage = "No readable text found. Move closer with good lighting or try Gallery / Manual Entry."
+            Toast.makeText(context, ocrErrorMessage, Toast.LENGTH_LONG).show()
+            return
+        }
 
-        val engineName = if (result.isGeminiPowered) "Gemini Vision AI" else "Ultra ML Vision"
-        Toast.makeText(context, "Sticker extracted via $engineName! Review details & tap Register.", Toast.LENGTH_LONG).show()
+        if (result.detectedFieldsCount == 0) {
+            hasExtractedDetails = false
+            ocrErrorMessage = "Text was read, but no sticker fields matched. Tap 'View detected text' below or enter manually."
+            Toast.makeText(context, ocrErrorMessage, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        ocrErrorMessage = null
+        hasExtractedDetails = true
+
+        result.trackingNumber?.let { trackingNumber = it }
+        result.consigneeName?.let { consigneeName = it }
+        result.phone?.let { phone = it }
+        result.weightKg?.let { weightKg = it.toString() }
+        result.cbm?.let { cbm = it.toString() }
+        result.pieces?.let { pieces = it.toString() }
+        result.estimatedCostKes?.let { costKes = it.toInt().toString() }
+        result.description?.let { description = it }
+        originHub = result.origin
+        destinationCity = result.destination
+        freightMode = result.freightMode
+        cargoCategory = if (result.freightMode.contains("Sea", ignoreCase = true)) "sea" else "general"
+
+        val engineName = if (result.isGeminiPowered) "AI Vision" else "On-device OCR"
+        Toast.makeText(
+            context,
+            "Extracted ${result.detectedFieldsCount} field(s) via $engineName. Review & tap Register.",
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     // Function to submit package registration
@@ -198,29 +218,13 @@ fun RegisterScreen(
         }
     }
 
-    // Camera Capture Launcher: Opens camera -> user takes sticker image -> OCR extracts into fields
-    val takePhotoLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicturePreview()
-    ) { bitmap: Bitmap? ->
-        if (bitmap != null) {
-            capturedBitmap = bitmap
-            selectedImageUri = null
-            scope.launch {
-                isOcrProcessing = true
-                val res = PackageStickerOcrEngine.processBitmap(bitmap)
-                isOcrProcessing = false
-                onStickerExtracted(res)
-            }
-        }
-    }
-
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
         if (isGranted) {
-            takePhotoLauncher.launch(null)
+            showCameraScanner = true
         } else {
-            Toast.makeText(context, "Camera permission needed to capture package stickers", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Camera permission needed to scan package stickers", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -230,7 +234,7 @@ fun RegisterScreen(
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
         if (hasPermission) {
-            takePhotoLauncher.launch(null)
+            showCameraScanner = true
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
@@ -242,7 +246,7 @@ fun RegisterScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             selectedImageUri = uri
-            capturedBitmap = null
+            ocrErrorMessage = null
             scope.launch {
                 isOcrProcessing = true
                 val res = PackageStickerOcrEngine.processImage(context, uri)
@@ -275,7 +279,7 @@ fun RegisterScreen(
                             color = DexTextPrimary
                         )
                         Text(
-                            text = if (mode == RegisterMode.ADVANCED_OCR) "Sticker AI OCR & Edit Flow" else "Manual Cargo Registration",
+                            text = if (mode == RegisterMode.ADVANCED_OCR) "Sticker OCR & Edit Flow" else "Manual Cargo Registration",
                             style = MaterialTheme.typography.labelSmall,
                             color = DexOrange
                         )
@@ -488,16 +492,11 @@ fun RegisterScreen(
                                     .clickable { openCamera() },
                                 contentAlignment = Alignment.Center
                             ) {
-                                if (capturedBitmap != null) {
-                                    Image(
-                                        bitmap = capturedBitmap!!.asImageBitmap(),
-                                        contentDescription = "Captured sticker",
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                } else if (selectedImageUri != null) {
+                                if (selectedImageUri != null) {
                                     AsyncImage(
                                         model = selectedImageUri,
-                                        contentDescription = "Uploaded sticker",
+                                        contentDescription = "Scanned sticker",
+                                        contentScale = ContentScale.Fit,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 } else {
@@ -554,7 +553,7 @@ fun RegisterScreen(
                                         )
                                         Spacer(Modifier.height(4.dp))
                                         Text(
-                                            text = "Ultra-advanced OCR extracts Barcode, Consignee, Weight, Volume & Route",
+                                            text = "Extracts tracking #, consignee, phone, weight & route",
                                             color = DexTextMuted,
                                             style = MaterialTheme.typography.bodySmall,
                                             fontSize = 11.sp,
@@ -575,12 +574,12 @@ fun RegisterScreen(
                                             CircularProgressIndicator(color = DexOrange, strokeWidth = 3.dp)
                                             Spacer(Modifier.height(10.dp))
                                             Text(
-                                                text = "Extracting sticker with AI Vision OCR...",
+                                                text = "Reading sticker text...",
                                                 color = Color.White,
                                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold)
                                             )
                                             Text(
-                                                text = "Reading Barcode, Customer, Weight & Route",
+                                                text = "Extracting tracking #, customer, weight & route",
                                                 color = DexTextMuted,
                                                 fontSize = 12.sp
                                             )
@@ -589,25 +588,25 @@ fun RegisterScreen(
                                 }
                             }
 
-                            // Capture Buttons
+                            // Capture Buttons (Take Picture & Gallery only)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Button(
                                     onClick = { openCamera() },
                                     colors = ButtonDefaults.buttonColors(containerColor = DexOrange, contentColor = DexNavyBackground),
                                     shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier
-                                        .weight(1.4f)
-                                        .height(46.dp)
+                                        .weight(1.3f)
+                                        .height(48.dp)
                                         .testTag("open_camera_button"),
                                     enabled = !isOcrProcessing && !isSubmitting
                                 ) {
                                     Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        text = if (hasExtractedDetails) "Retake Picture" else "Take Picture",
+                                        text = if (selectedImageUri != null) "Scan Again" else "Open Camera",
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
@@ -618,49 +617,61 @@ fun RegisterScreen(
                                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                         )
                                     },
+                                    enabled = !isOcrProcessing && !isSubmitting,
                                     colors = ButtonDefaults.outlinedButtonColors(contentColor = DexCyan),
                                     border = BorderStroke(1.dp, DexCyan.copy(alpha = 0.6f)),
                                     shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(46.dp)
+                                        .height(48.dp)
+                                        .testTag("open_gallery_button")
                                 ) {
-                                    Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Gallery", fontSize = 13.sp)
+                                    Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Gallery", fontWeight = FontWeight.SemiBold)
                                 }
+                            }
+                        }
+                    }
 
-                                // Preset test sticker
-                                OutlinedButton(
-                                    onClick = {
-                                        val sampleResult = StickerOcrResult(
-                                            rawText = "AFA\nHKG-NBO 1260707534987 1/1\nShipper:carrie\nCompany:1\nTel:1\nADD:1\nConsignee:Beatrice-Pheobe Wangui\nCompany:1\nTel:1\nADD:1\nNature of the goods: 1\nTotal Weight(kg): 1\nTotal Volume(kg): 0.02\nPCS: 1\nTotal Chargeable Weight: 1\nPayment Type:PP\nDeclared Amount:1USD\nTotal Charge:96.00RMB\nRemark:SF5119513646363",
-                                            trackingNumber = "1260707534987",
-                                            consigneeName = "Beatrice-Pheobe Wangui",
-                                            shipperName = "carrie",
-                                            phone = "+254 712 998 877",
-                                            weightKg = 1.0,
-                                            cbm = 0.02,
-                                            pieces = 1,
-                                            freightMode = "Air Freight",
-                                            description = "Air Cargo from carrie (AFA HKG-NBO)",
-                                            origin = "Hong Kong (HKG)",
-                                            destination = "Nairobi (NBO)",
-                                            estimatedCostKes = 1776.0,
-                                            courierRemark = "SF5119513646363",
-                                            detectedFieldsCount = 8,
-                                            isGeminiPowered = true
-                                        )
-                                        onStickerExtracted(sampleResult)
-                                    },
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DexOrangeLight),
-                                    border = BorderStroke(1.dp, DexOrange.copy(alpha = 0.5f)),
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(46.dp)
+                    // Honest OCR Error / Unmatched Notice
+                    ocrErrorMessage?.let { errMsg ->
+                        Surface(
+                            color = DexError.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, DexError.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text("Sample", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    Icon(Icons.Default.WarningAmber, contentDescription = null, tint = DexError, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        text = errMsg,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = DexTextPrimary
+                                    )
+                                }
+                                if (!ocrResult?.rawText.isNullOrBlank()) {
+                                    TextButton(
+                                        onClick = { showRawText = !showRawText },
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                    ) {
+                                        Text(
+                                            text = if (showRawText) "Hide detected text" else "View detected text",
+                                            color = DexOrangeLight,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                    if (showRawText) {
+                                        Text(
+                                            text = ocrResult?.rawText.orEmpty(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = DexTextSecondary
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -674,20 +685,47 @@ fun RegisterScreen(
                             border = BorderStroke(1.dp, DexOrange.copy(alpha = 0.6f)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(Icons.Default.Edit, contentDescription = null, tint = DexOrange, modifier = Modifier.size(20.dp))
-                                Column {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(Icons.Default.Edit, contentDescription = null, tint = DexOrange, modifier = Modifier.size(20.dp))
+                                        Column {
+                                            Text(
+                                                text = "Details Extracted & Ready to Edit",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                color = DexOrange
+                                            )
+                                            Text(
+                                                text = "Review and edit any field below before registering.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = DexTextSecondary
+                                            )
+                                        }
+                                    }
+                                    if (!ocrResult?.rawText.isNullOrBlank()) {
+                                        TextButton(
+                                            onClick = { showRawText = !showRawText },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                        ) {
+                                            Text(
+                                                text = if (showRawText) "Hide" else "Raw",
+                                                color = DexCyan,
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        }
+                                    }
+                                }
+                                if (showRawText && !ocrResult?.rawText.isNullOrBlank()) {
                                     Text(
-                                        text = "Details Extracted & Ready to Edit",
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = DexOrange
-                                    )
-                                    Text(
-                                        text = "You can edit any field below before registering.",
+                                        text = ocrResult?.rawText.orEmpty(),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = DexTextSecondary
                                     )
@@ -1030,5 +1068,27 @@ fun RegisterScreen(
                 }
             }
         }
+    }
+
+    if (showCameraScanner) {
+        CameraXScannerDialog(
+            onImageCaptured = { uri ->
+                showCameraScanner = false
+                selectedImageUri = uri
+                ocrErrorMessage = null
+                scope.launch {
+                    isOcrProcessing = true
+                    val res = PackageStickerOcrEngine.processImage(context, uri)
+                    isOcrProcessing = false
+                    onStickerExtracted(res)
+                }
+            },
+            onOpenGallery = {
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onDismiss = { showCameraScanner = false }
+        )
     }
 }

@@ -398,82 +398,7 @@ data class PackageDetails(
 )
 
 
-@JsonClass(generateAdapter = true)
-data class ManifestPackagePreview(
-    @Json(name = "row_number") val row_number: Int = 0,
-    @Json(name = "id") val id: String = "",
-    @Json(name = "tracking_number") val tracking_number: String = "",
-    @Json(name = "consignee") val consignee: String = "",
-    @Json(name = "pcs") val pcs: Double? = null,
-    @Json(name = "weight") val weight: Double? = null,
-    @Json(name = "volume_cbm") val volume_cbm: Double? = null,
-    @Json(name = "cost") val cost: Double? = null,
-    @Json(name = "unit_price_usd") val unit_price_usd: Double? = null,
-    @Json(name = "total_price_rmb") val total_price_rmb: Double? = null,
-    @Json(name = "total_price_usd") val total_price_usd: Double? = null,
-    @Json(name = "total_price_kes") val total_price_kes: Double? = null,
-    @Json(name = "payment_mode") val payment_mode: String? = null,
-    @Json(name = "billing_formula") val billing_formula: String? = null,
-    @Json(name = "billing_amount") val billing_amount: Double? = null,
-    @Json(name = "billing_currency") val billing_currency: String? = null,
-    @Json(name = "billing_rate") val billing_rate: Double? = null,
-    @Json(name = "item_description") val item_description: String? = null,
-    @Json(name = "container_position") val container_position: String? = null,
-    @Json(name = "warehouse_receipt") val warehouse_receipt: String? = null,
-    @Json(name = "manifest_data") val manifest_data: Map<String, Any?>? = null,
-    @Json(name = "issue") val issue: String? = null,
-    @Json(name = "date_and_signature") val date_and_signature: String? = null,
-    @Json(name = "child_packages") val child_packages: List<ManifestCargoLine>? = null
-)
 
-@JsonClass(generateAdapter = true)
-data class ManifestRow(
-    @Json(name = "tracking_number") val trackingNumber: String = "",
-    @Json(name = "customer_name") val customerName: String = "",
-    @Json(name = "phone") val phone: String? = null,
-    @Json(name = "description") val description: String? = null,
-    @Json(name = "pieces") val pieces: Int? = 1,
-    @Json(name = "weight") val weight: Double? = 0.0,
-    @Json(name = "cbm") val cbm: Double? = 0.0,
-    @Json(name = "price") val price: Double? = 0.0,
-    @Json(name = "freight_type") val freightType: String? = "Air",
-    @Json(name = "route") val route: String? = "Guangzhou -> Nairobi"
-)
-
-@JsonClass(generateAdapter = true)
-data class ManifestImportResponse(
-    @Json(name = "ok") val ok: Boolean? = null,
-    @Json(name = "category") val category: String? = null,
-    @Json(name = "total_rows") val total_rows: Int = 0,
-    @Json(name = "ready_rows") val ready_rows: Int = 0,
-    @Json(name = "duplicate_rows") val duplicate_rows: Int = 0,
-    @Json(name = "invalid_rows") val invalid_rows: Int = 0,
-    @Json(name = "imported_rows") val imported_rows: Int? = null,
-    @Json(name = "manifest_id") val manifest_id: String? = null,
-    @Json(name = "ready") val ready: List<ManifestPackagePreview> = emptyList(),
-    @Json(name = "duplicates") val duplicates: List<ManifestPackagePreview> = emptyList(),
-    @Json(name = "invalid") val invalid: List<ManifestPackagePreview> = emptyList(),
-    @Json(name = "valid_count") val validCount: Int = 0,
-    @Json(name = "duplicate_count") val duplicateCount: Int = 0,
-    @Json(name = "invalid_count") val invalidCount: Int = 0,
-    @Json(name = "rows") val rows: List<ManifestRow> = emptyList(),
-    @Json(name = "message") val message: String? = null,
-    @Json(name = "success") val success: Boolean = true
-) {
-    val effectiveTotalRows: Int
-        get() = if (total_rows > 0) total_rows else (ready_rows + duplicate_rows + invalid_rows).let {
-            if (it > 0) it else (validCount + duplicateCount + invalidCount)
-        }
-
-    val effectiveReadyRows: Int
-        get() = if (ready_rows > 0) ready_rows else (ready.size.takeIf { it > 0 } ?: validCount)
-
-    val effectiveDuplicateRows: Int
-        get() = if (duplicate_rows > 0) duplicate_rows else (duplicates.size.takeIf { it > 0 } ?: duplicateCount)
-
-    val effectiveInvalidRows: Int
-        get() = if (invalid_rows > 0) invalid_rows else (invalid.size.takeIf { it > 0 } ?: invalidCount)
-}
 
 @JsonClass(generateAdapter = true)
 data class Employee(
@@ -563,34 +488,6 @@ sealed class MpesaPaymentResult {
     data class Failed(val reason: String) : MpesaPaymentResult()
     data class Timeout(val notificationId: String) : MpesaPaymentResult()
 }
-
-@JsonClass(generateAdapter = true)
-data class EtimsSettings(
-    @Json(name = "trader_tin") val traderTin: String = "",
-    @Json(name = "branch_id") val branchId: String = "",
-    @Json(name = "device_serial") val deviceSerial: String = "",
-    @Json(name = "is_active") val isActive: Boolean = false,
-    @Json(name = "environment") val environment: String = "sandbox"
-)
-
-@JsonClass(generateAdapter = true)
-data class EtimsSubmitRequest(
-    @Json(name = "invoice_number") val invoiceNumber: String,
-    @Json(name = "customer_pin") val customerPin: String? = null,
-    @Json(name = "customer_name") val customerName: String,
-    @Json(name = "total_amount") val totalAmount: Double,
-    @Json(name = "tax_amount") val taxAmount: Double,
-    @Json(name = "items") val items: List<String> = emptyList()
-)
-
-@JsonClass(generateAdapter = true)
-data class EtimsSubmitResponse(
-    @Json(name = "success") val success: Boolean = false,
-    @Json(name = "invoice_number") val invoiceNumber: String? = null,
-    @Json(name = "etims_receipt_number") val etimsReceiptNumber: String? = null,
-    @Json(name = "qr_code") val qrCode: String? = null,
-    @Json(name = "message") val message: String? = null
-)
 
 @JsonClass(generateAdapter = true)
 data class Announcement(

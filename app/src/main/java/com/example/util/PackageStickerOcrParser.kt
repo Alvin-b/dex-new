@@ -3,6 +3,8 @@ package com.example.util
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import com.example.BuildConfig
 import com.google.mlkit.vision.common.InputImage
@@ -38,7 +40,8 @@ data class StickerOcrResult(
     val estimatedCostKes: Double? = null,
     val courierRemark: String? = null,
     val detectedFieldsCount: Int = 0,
-    val isGeminiPowered: Boolean = false
+    val isGeminiPowered: Boolean = false,
+    val errorMessage: String? = null
 )
 
 object PackageStickerOcrEngine {
@@ -47,44 +50,100 @@ object PackageStickerOcrEngine {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
-    suspend fun processImage(context: Context, imageUri: Uri): StickerOcrResult = withContext(Dispatchers.IO) {
-        val bitmap = try {
-            context.contentResolver.openInputStream(imageUri)?.use {
-                BitmapFactory.decodeStream(it)
+    private fun decodeSampledAndRotatedBitmap(context: Context, imageUri: Uri, maxDim: Int = 1600): Bitmap? {
+        return try {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(imageUri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, boundsOpts)
+            }
+            if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
+
+            var sampleSize = 1
+            while (boundsOpts.outWidth / sampleSize > maxDim * 2 || boundsOpts.outHeight / sampleSize > maxDim * 2) {
+                sampleSize *= 2
+            }
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val rawBitmap = context.contentResolver.openInputStream(imageUri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
+            } ?: return null
+
+            val rotationDegrees = try {
+                context.contentResolver.openInputStream(imageUri)?.use { stream ->
+                    val exif = ExifInterface(stream)
+                    when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                        ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                        ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                        ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                        else -> 0f
+                    }
+                } ?: 0f
+            } catch (_: Throwable) {
+                0f
+            }
+
+            val rotated = if (rotationDegrees != 0f) {
+                val matrix = Matrix().apply { postRotate(rotationDegrees) }
+                Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true)
+            } else {
+                rawBitmap
+            }
+
+            if (rotated.width > maxDim || rotated.height > maxDim) {
+                val ratio = minOf(maxDim.toFloat() / rotated.width, maxDim.toFloat() / rotated.height)
+                Bitmap.createScaledBitmap(
+                    rotated,
+                    (rotated.width * ratio).toInt().coerceAtLeast(1),
+                    (rotated.height * ratio).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else {
+                rotated
             }
         } catch (_: Throwable) {
             null
         }
+    }
 
+    suspend fun processImage(context: Context, imageUri: Uri): StickerOcrResult = withContext(Dispatchers.IO) {
+        val bitmap = decodeSampledAndRotatedBitmap(context, imageUri, maxDim = 1600)
         if (bitmap != null) {
-            val geminiResult = tryGeminiVisionOcr(bitmap)
-            if (geminiResult != null && geminiResult.detectedFieldsCount >= 2) {
-                return@withContext geminiResult
-            }
+            val res = processBitmap(bitmap)
+            if (res.errorMessage == null) return@withContext res
         }
 
-        // Local ML Kit fallback
+        // Secondary fallback directly from URI
         return@withContext suspendCancellableCoroutine { continuation ->
             try {
                 val inputImage = InputImage.fromFilePath(context, imageUri)
                 recognizer.process(inputImage)
                     .addOnSuccessListener { visionText ->
-                        val result = parseStickerText(visionText)
-                        continuation.resume(result)
+                        if (continuation.isActive) {
+                            continuation.resume(parseStickerText(visionText))
+                        }
                     }
                     .addOnFailureListener { error ->
-                        continuation.resume(
-                            StickerOcrResult(
-                                rawText = "OCR Recognition note: ${error.localizedMessage.orEmpty()}"
+                        if (continuation.isActive) {
+                            continuation.resume(
+                                StickerOcrResult(
+                                    rawText = "",
+                                    errorMessage = error.localizedMessage ?: "Failed to read text from image."
+                                )
                             )
-                        )
+                        }
                     }
             } catch (e: Throwable) {
-                continuation.resume(
-                    StickerOcrResult(
-                        rawText = "Failed to open image: ${e.message.orEmpty()}"
+                if (continuation.isActive) {
+                    continuation.resume(
+                        StickerOcrResult(
+                            rawText = "",
+                            errorMessage = "Could not open image: ${e.localizedMessage ?: "unknown error"}"
+                        )
                     )
-                )
+                }
             }
         }
     }
@@ -95,28 +154,35 @@ object PackageStickerOcrEngine {
             return@withContext geminiResult
         }
 
-        // Local ML Kit fallback
+        // Local on-device ML Kit text recognition
         return@withContext suspendCancellableCoroutine { continuation ->
             try {
                 val inputImage = InputImage.fromBitmap(bitmap, 0)
                 recognizer.process(inputImage)
                     .addOnSuccessListener { visionText ->
-                        val result = parseStickerText(visionText)
-                        continuation.resume(result)
+                        if (continuation.isActive) {
+                            continuation.resume(parseStickerText(visionText))
+                        }
                     }
                     .addOnFailureListener { error ->
-                        continuation.resume(
-                            StickerOcrResult(
-                                rawText = "OCR Recognition note: ${error.localizedMessage.orEmpty()}"
+                        if (continuation.isActive) {
+                            continuation.resume(
+                                StickerOcrResult(
+                                    rawText = "",
+                                    errorMessage = error.localizedMessage ?: "Text recognition failed on this image."
+                                )
                             )
-                        )
+                        }
                     }
             } catch (e: Throwable) {
-                continuation.resume(
-                    StickerOcrResult(
-                        rawText = "Failed to process bitmap: ${e.message.orEmpty()}"
+                if (continuation.isActive) {
+                    continuation.resume(
+                        StickerOcrResult(
+                            rawText = "",
+                            errorMessage = "Failed to process image: ${e.localizedMessage ?: "unknown error"}"
+                        )
                     )
-                )
+                }
             }
         }
     }
@@ -247,14 +313,14 @@ object PackageStickerOcrEngine {
                 consigneeName = consignee,
                 shipperName = shipper,
                 phone = phone,
-                weightKg = wt ?: 1.0,
-                cbm = cbm ?: 0.02,
-                pieces = pcs ?: 1,
+                weightKg = wt,
+                cbm = cbm,
+                pieces = pcs,
                 freightMode = mode,
-                description = desc ?: "Air Cargo from ${shipper ?: "Shipper"} (AI Vision)",
+                description = desc,
                 origin = origin,
                 destination = destination,
-                estimatedCostKes = costKes,
+                estimatedCostKes = if (wt != null || cbm != null || rmb != null) costKes else null,
                 courierRemark = remark,
                 detectedFieldsCount = count,
                 isGeminiPowered = true
@@ -361,27 +427,31 @@ object PackageStickerOcrEngine {
         // 4. Extract Primary Barcode / Tracking Number if not extracted yet
         if (trackingNumber == null) {
             val trackPatterns = listOf(
-                Pattern.compile("(?i)(?:TRACKING|TRK|AWB|AIRWAYBILL|WAYBILL|NO|NUMBER)[\\s:#.-]*([A-Z0-9-]{8,25})"),
-                Pattern.compile("\\b([0-9]{10,15})\\b"),
-                Pattern.compile("(SF[0-9]{11,15})"),
-                Pattern.compile("(DEX-[A-Z0-9-]+)"),
-                Pattern.compile("(CN-[0-9]{6,12})")
+                Pattern.compile("(?i)(?:TRACKING|TRK|AWB|AIRWAYBILL|WAYBILL|运单号|单号|NO\\.?|NUMBER)[\\s:#.-]*([A-Z0-9-]{8,25})"),
+                Pattern.compile("\\b(SF[0-9]{11,15})\\b"),
+                Pattern.compile("\\b(LP[0-9]{10,18})\\b"),
+                Pattern.compile("\\b(DEX-[A-Z0-9-]{4,})\\b"),
+                Pattern.compile("\\b(DX-[A-Z0-9-]{4,})\\b"),
+                Pattern.compile("\\b(CN-?[0-9]{6,14})\\b"),
+                Pattern.compile("\\b([0-9]{10,15})\\b")
             )
 
             for (p in trackPatterns) {
                 if (trackingNumber != null) break
-                for (line in lines) {
+                for (i in lines.indices) {
+                    val line = lines[i]
+                    if (line.contains("TEL", ignoreCase = true) ||
+                        line.contains("PHONE", ignoreCase = true) ||
+                        line.contains("MOBILE", ignoreCase = true) ||
+                        line.contains("WEIGHT", ignoreCase = true)
+                    ) continue
                     val m = p.matcher(line)
                     if (m.find()) {
-                        val candidate = m.group(1)?.trim()
-                        if (candidate != null && candidate.length >= 8) {
-                            if (!line.contains("TEL", ignoreCase = true) &&
-                                !line.contains("PHONE", ignoreCase = true) &&
-                                !line.contains("WEIGHT", ignoreCase = true)
-                            ) {
-                                trackingNumber = candidate.uppercase()
-                                break
-                            }
+                        val candidate = m.group(1)?.trim()?.uppercase() ?: continue
+                        val isLikelyKenyaPhone = candidate.matches(Regex("^(254|0)[71]\\d{8}$"))
+                        if (candidate.length >= 8 && !isLikelyKenyaPhone) {
+                            trackingNumber = candidate
+                            break
                         }
                     }
                 }
@@ -392,32 +462,39 @@ object PackageStickerOcrEngine {
             trackingNumber = courierRemark
         }
 
-        // 5. Extract Consignee Name (e.g., Consignee:Beatrice-Pheobe Wangui)
-        val consigneePattern = Pattern.compile("(?i)(?:CONSIGNEE|TO|CUSTOMER|CLIENT|RECIPIENT|RECEIVER|收件人)[\\s:#.-]*([A-Za-z\\s.'-]{3,45})")
-        for (line in lines) {
-            val m = consigneePattern.matcher(line)
-            if (m.find()) {
-                val candidate = m.group(1)?.trim()
-                if (!candidate.isNullOrBlank() && candidate.length >= 3 &&
-                    !candidate.contains("DEX", ignoreCase = true) &&
-                    candidate != "1" && !candidate.equals("company", ignoreCase = true)
-                ) {
-                    consigneeName = candidate
-                    break
+        // Helper for labels whose value may appear on the next line (common on thermal labels)
+        fun findLabelValue(labelRegex: String): String? {
+            val sameLine = Pattern.compile("(?i)(?:$labelRegex)[\\s:#：.-]+(.+)")
+            val labelOnly = Pattern.compile("(?i)^(?:$labelRegex)[\\s:#：.-]*$")
+            for (i in lines.indices) {
+                val line = lines[i]
+                val m = sameLine.matcher(line)
+                if (m.find()) {
+                    val v = m.group(1)?.trim()
+                    if (!v.isNullOrBlank()) return v
+                } else if (labelOnly.matcher(line).matches() && i + 1 < lines.size) {
+                    val next = lines[i + 1].trim()
+                    if (next.isNotBlank()) return next
                 }
+            }
+            return null
+        }
+
+        // 5. Extract Consignee Name (same line or next line)
+        val consigneeCandidate = findLabelValue("CONSIGNEE|CUSTOMER|CLIENT|RECIPIENT|RECEIVER|TO|收件人")
+        if (!consigneeCandidate.isNullOrBlank()) {
+            val cleaned = consigneeCandidate.replace(Regex("[^A-Za-z\\s.'-]"), " ").trim().replace(Regex("\\s+"), " ")
+            if (cleaned.length >= 3 && !cleaned.contains("DEX", ignoreCase = true) && !cleaned.equals("company", ignoreCase = true)) {
+                consigneeName = cleaned.take(45)
             }
         }
 
-        // 6. Extract Shipper Name (e.g., Shipper:carrie)
-        val shipperPattern = Pattern.compile("(?i)(?:SHIPPER|FROM|SENDER|寄件人)[\\s:#.-]*([A-Za-z\\s.'-]{2,35})")
-        for (line in lines) {
-            val m = shipperPattern.matcher(line)
-            if (m.find()) {
-                val candidate = m.group(1)?.trim()
-                if (!candidate.isNullOrBlank() && candidate.length >= 2 && candidate != "1") {
-                    shipperName = candidate
-                    break
-                }
+        // 6. Extract Shipper Name (same line or next line)
+        val shipperCandidate = findLabelValue("SHIPPER|FROM|SENDER|寄件人")
+        if (!shipperCandidate.isNullOrBlank()) {
+            val cleaned = shipperCandidate.replace(Regex("[^A-Za-z\\s.'-]"), " ").trim().replace(Regex("\\s+"), " ")
+            if (cleaned.length >= 2 && cleaned != "1") {
+                shipperName = cleaned.take(35)
             }
         }
 
@@ -522,17 +599,18 @@ object PackageStickerOcrEngine {
             description = if (shipperName != null) "Cargo from $shipperName (AFA Air Freight)" else "General Air Cargo"
         }
 
+        val hasRealDescription = description != null && description != "General Air Cargo"
         // Detect Freight Mode from keywords
         if (fullText.contains("Sea Freight", ignoreCase = true) || fullText.contains("Ocean", ignoreCase = true) || fullText.contains("LCL", ignoreCase = true) || fullText.contains("Container", ignoreCase = true)) {
             freightMode = "Sea Freight"
         }
 
-        // Cost Calculation in KES:
-        val calculatedCostKes = when {
+        // Cost Calculation in KES only when actual metrics were found
+        val calculatedCostKes: Double? = when {
             totalChargeRmb != null -> totalChargeRmb * 18.5
             weightKg != null && weightKg > 0 -> (weightKg * 1100.0).coerceAtLeast(1500.0)
             cbm != null && cbm > 0 -> (cbm * 45000.0).coerceAtLeast(1500.0)
-            else -> 1776.0
+            else -> null
         }
 
         var count = 0
@@ -542,7 +620,7 @@ object PackageStickerOcrEngine {
         if (weightKg != null) count++
         if (cbm != null) count++
         if (pieces != null) count++
-        if (!description.isNullOrBlank()) count++
+        if (hasRealDescription) count++
         if (!courierRemark.isNullOrBlank()) count++
 
         return StickerOcrResult(
@@ -551,11 +629,11 @@ object PackageStickerOcrEngine {
             consigneeName = consigneeName,
             shipperName = shipperName,
             phone = phone,
-            weightKg = weightKg ?: 1.0,
-            cbm = cbm ?: 0.02,
-            pieces = pieces ?: 1,
+            weightKg = weightKg,
+            cbm = cbm,
+            pieces = pieces,
             freightMode = freightMode,
-            description = description,
+            description = if (hasRealDescription) description else null,
             origin = origin,
             destination = destination,
             estimatedCostKes = calculatedCostKes,

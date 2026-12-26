@@ -176,7 +176,7 @@ fun AppErrorBanner(
 
 /**
  * Full-screen or centered card error state with Retry action.
- * Ideal for PackageDetails, Manifest, or Staff screens when data loading fails.
+ * Ideal for PackageDetails or Staff screens when data loading fails.
  */
 @Composable
 fun AppErrorState(

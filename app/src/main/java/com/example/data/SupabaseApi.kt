@@ -101,6 +101,13 @@ interface SupabaseApi {
         @Query("select") select: String = "*"
     ): Response<List<CargoPackage>>
 
+    @GET("rest/v1/cargo_packages")
+    suspend fun searchCargoPackagesByTracking(
+        @Query("tracking_number") trackingFilter: String, // e.g. "ilike.*ABC*"
+        @Query("select") select: String = "*",
+        @Query("limit") limit: Int = 20
+    ): Response<List<CargoPackage>>
+
     @PATCH("rest/v1/cargo_packages")
     suspend fun updateCargoPackage(
         @Query("id") idFilter: String, // e.g. "eq.<id>"

@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -28,6 +29,7 @@ import com.example.domain.Employee
 import com.example.domain.UserRole
 import com.example.domain.UserSession
 import com.example.ui.components.AppErrorBanner
+import com.example.ui.components.DexSearchBar
 import com.example.ui.theme.*
 import com.example.util.ErrorFormatter
 import kotlinx.coroutines.launch
@@ -36,7 +38,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun StaffScreen(
     session: UserSession,
-    repository: DexRepository
+    repository: DexRepository,
+    onBack: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -59,6 +62,24 @@ fun StaffScreen(
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var staffList by remember { mutableStateOf<List<Employee>>(emptyList()) }
+    var staffSearchQuery by remember { mutableStateOf("") }
+
+    val filteredStaff = remember(staffList, staffSearchQuery) {
+        if (staffSearchQuery.isBlank()) {
+            staffList
+        } else {
+            val q = staffSearchQuery.trim().lowercase()
+            staffList.filter { emp ->
+                listOfNotNull(
+                    emp.name,
+                    emp.email,
+                    emp.employeeCode,
+                    emp.role,
+                    emp.phone
+                ).any { it.lowercase().contains(q) }
+            }
+        }
+    }
 
     val isAdmin = session.role == UserRole.ADMIN
 
@@ -86,29 +107,29 @@ fun StaffScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            "DEX Staff & Access Control",
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
-                        )
-                        Text(
-                            "Official Admin Management API",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = DexOrange
-                        )
+                navigationIcon = {
+                    if (onBack != null) {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = DexTextPrimary)
+                        }
                     }
+                },
+                title = {
+                    Text(
+                        "Staff",
+                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
+                    )
                 },
                 actions = {
                     IconButton(
                         onClick = { loadStaff() },
                         modifier = Modifier.testTag("refresh_staff_button")
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = DexOrange)
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = DexTextSecondary)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = DexNavySurface,
+                    containerColor = DexNavyBackground,
                     titleContentColor = DexTextPrimary
                 )
             )
@@ -138,64 +159,18 @@ fun StaffScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .padding(16.dp),
+                .padding(padding),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 88.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Stats summary
+            // Clean inline stats summary
             item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = DexNavySurface),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(
-                                "Logistics Personnel Roster",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = DexTextPrimary
-                            )
-                            Text(
-                                "Nairobi & Guangzhou Operations",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = DexTextSecondary
-                            )
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Surface(
-                                color = DexSuccess.copy(alpha = 0.18f),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                val activeCount = staffList.count { it.isActive }
-                                Text(
-                                    text = "$activeCount Active",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = DexSuccess,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                                )
-                            }
-                            Surface(
-                                color = DexOrange.copy(alpha = 0.18f),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Text(
-                                    text = "${staffList.size} Total",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = DexOrange,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                                )
-                            }
-                        }
-                    }
-                }
+                val activeCount = staffList.count { it.isActive }
+                Text(
+                    text = "$activeCount active  •  ${staffList.size} total employees",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = DexTextSecondary
+                )
             }
 
             // Error banner if any
@@ -262,8 +237,20 @@ fun StaffScreen(
                 }
             }
 
+            // Search staff bar
+            if (staffList.isNotEmpty()) {
+                item {
+                    DexSearchBar(
+                        query = staffSearchQuery,
+                        onQueryChange = { staffSearchQuery = it },
+                        placeholder = "Search staff by name, role, code, email...",
+                        inputTestTag = "staff_search_input"
+                    )
+                }
+            }
+
             // Employee items
-            items(staffList, key = { it.id.ifBlank { it.email ?: it.employeeCode } }) { emp ->
+            items(filteredStaff, key = { it.id.ifBlank { it.email ?: it.employeeCode } }) { emp ->
                 val isSelf = emp.id == session.id || (emp.email != null && emp.email.equals(session.email, ignoreCase = true))
 
                 Card(

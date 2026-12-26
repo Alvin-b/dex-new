@@ -26,12 +26,15 @@ import androidx.compose.runtime.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.DexRepository
@@ -44,6 +47,9 @@ import com.example.domain.PaymentAllocation
 import com.example.domain.PaymentNotification
 import com.example.domain.UserRole
 import com.example.domain.UserSession
+import com.example.ui.components.DexSearchBar
+import com.example.ui.components.LinkPackageToPaymentDialog
+import com.example.ui.components.PickUnlinkedPaymentDialog
 import com.example.ui.theme.*
 import com.example.util.ErrorFormatter
 import kotlinx.coroutines.launch
@@ -94,6 +100,10 @@ fun PackagesScreen(
     // Dialog states
     var detailsDialogGroup by remember { mutableStateOf<PackageDisplayGroup?>(null) }
     var releaseDialogGroup by remember { mutableStateOf<PackageDisplayGroup?>(null) }
+    var linkPackageGroup by remember { mutableStateOf<PackageDisplayGroup?>(null) }
+    var isLinkingPayment by remember { mutableStateOf(false) }
+    var showPickPaymentDialog by remember { mutableStateOf(false) }
+    var selectedNotifForMultiLink by remember { mutableStateOf<PaymentNotification?>(null) }
     var updateStatusDialogGroup by remember { mutableStateOf<PackageDisplayGroup?>(null) }
     var isReleasingPackage by remember { mutableStateOf(false) }
     var reminderDialogPackage by remember { mutableStateOf<CargoPackage?>(null) }
@@ -103,6 +113,7 @@ fun PackagesScreen(
 
     val isOfflineMode by repository.isOfflineMode.collectAsState()
     val realtimePackages by repository.packagesFlow.collectAsStateWithLifecycle()
+    val realtimeNotifications by repository.paymentNotificationsFlow.collectAsStateWithLifecycle()
 
     LaunchedEffect(realtimePackages) {
         packages = realtimePackages
@@ -113,6 +124,7 @@ fun PackagesScreen(
             isLoading = true
             try {
                 packages = repository.getPackages(forceOnline = true)
+                repository.getPaymentNotifications()
             } finally {
                 isLoading = false
             }
@@ -121,6 +133,10 @@ fun PackagesScreen(
 
     LaunchedEffect(Unit) {
         loadData()
+    }
+
+    val unlinkedNotifications = remember(realtimeNotifications) {
+        realtimeNotifications.filter { !it.status.equals("LINKED", ignoreCase = true) }
     }
 
     // Role-specific scoping: If SALES_REP, prioritize or filter to their assigned packages
@@ -136,13 +152,6 @@ fun PackagesScreen(
         }
     }
 
-    // Category filtering based on desktop requirements:
-    // - All
-    // - General Cargo · Air
-    // - Special Cargo · Air
-    // - Sea Cargo
-    // - Unpaid
-    // - Paid
     val filteredRawPackages = remember(roleScopedPackages, searchQuery, selectedCategory) {
         roleScopedPackages.filter { pkg ->
             val cat = pkg.category.lowercase()
@@ -151,6 +160,7 @@ fun PackagesScreen(
 
             val categoryMatch = when (selectedCategory) {
                 "all" -> true
+                "air" -> !isSea
                 "general_air" -> !isSea && (cat.contains("general") || mode.contains("air")) && !cat.contains("special")
                 "special_air" -> !isSea && cat.contains("special")
                 "sea" -> isSea
@@ -180,11 +190,6 @@ fun PackagesScreen(
         }
     }
 
-    // Sea Cargo grouping:
-    // "Sea Cargo rows that belong to the same parent consignment or sharing the same client/billing details
-    // should display as one grouped package row:
-    // Show 'X cargo lines', allow expanding or tapping to view child cargo lines (warehouse receipt, pieces, CBM, description).
-    // Do not explode them into many independent packages in the main list."
     val displayGroups = remember(filteredRawPackages) {
         val airPackages = filteredRawPackages.filter {
             val isSea = it.category.lowercase() == "sea" || it.mode.lowercase().contains("sea") || it.isSeaGroup
@@ -263,100 +268,136 @@ fun PackagesScreen(
     val totalPaidRevenue = remember(roleScopedPackages) { roleScopedPackages.filter { it.isPaid }.sumOf { it.cost ?: 0.0 } }
     val totalUnpaidPending = remember(roleScopedPackages) { roleScopedPackages.filter { !it.isPaid }.sumOf { it.cost ?: 0.0 } }
 
+    val unpaidGroups = remember(displayGroups) { displayGroups.filter { !it.isPaid } }
+    val paidGroups = remember(displayGroups) { displayGroups.filter { it.isPaid } }
+
     Scaffold(
         topBar = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(DexNavySurface)
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .background(DexNavyBackground)
+                    .padding(top = 8.dp, bottom = 4.dp)
             ) {
+                // Title + Link Payment + Refresh (clean single row, exact horizontal alignment)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Text(
-                            text = if (session.role == UserRole.SALES_REP) "My Assigned Packages" else "All Cargo Packages",
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            text = if (session.role == UserRole.SALES_REP) "My Cargo" else "Packages",
+                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                             color = DexTextPrimary
                         )
-                        Text(
-                            text = "${displayGroups.size} cargo rows (${filteredRawPackages.size} packages) • " + if (isOfflineMode) "Offline Mode" else "Live Cloud Sync",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (isOfflineMode) DexWarning else DexSuccess
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .background(if (isOfflineMode) DexWarning else DexSuccess, CircleShape)
                         )
                     }
 
-                    IconButton(
-                        onClick = { loadData() },
-                        modifier = Modifier.testTag("refresh_packages_button")
-                    ) {
-                        if (isLoading) {
-                            CircularProgressIndicator(modifier = Modifier.size(20.dp), color = DexOrange, strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = DexOrange)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FilledTonalButton(
+                            onClick = { showPickPaymentDialog = true },
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = if (unlinkedNotifications.isNotEmpty()) DexOrangePill else DexNavySurface,
+                                contentColor = if (unlinkedNotifications.isNotEmpty()) DexOrangeLight else DexTextSecondary
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .heightIn(min = 36.dp)
+                                .testTag("packages_link_payment_banner_button")
+                        ) {
+                            Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = if (unlinkedNotifications.isNotEmpty()) "Link (${unlinkedNotifications.size})" else "Link",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { loadData() },
+                            modifier = Modifier.testTag("refresh_packages_button")
+                        ) {
+                            if (isLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = DexOrange,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(Icons.Default.Refresh, contentDescription = "Refresh packages", tint = DexTextSecondary)
+                            }
                         }
                     }
                 }
 
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
 
-                // Search field
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search tracking #, client, phone, description...", color = DexTextMuted) },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search", tint = DexOrange) },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(Icons.Default.Close, contentDescription = "Clear", tint = DexTextSecondary)
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = DexOrange,
-                        unfocusedBorderColor = DexNavyBorder,
-                        focusedTextColor = DexTextPrimary,
-                        unfocusedTextColor = DexTextPrimary
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("packages_search_input")
-                )
+                // Search bar (symmetric 16.dp margins)
+                Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                    DexSearchBar(
+                        query = searchQuery,
+                        onQueryChange = { searchQuery = it },
+                        placeholder = "Search tracking #, client, phone...",
+                        inputTestTag = "packages_search_input"
+                    )
+                }
 
                 Spacer(Modifier.height(8.dp))
 
-                // Desktop-aligned Category Tabs:
-                // All, General Cargo · Air, Special Cargo · Air, Sea Cargo, Unpaid, Paid
+                // Uniform FilterChip strip (proper M3 sizing and 48.dp touch targets)
                 val filterOptions = listOf(
-                    "all" to "All",
-                    "general_air" to "General Cargo · Air",
-                    "special_air" to "Special Cargo · Air",
-                    "sea" to "Sea Cargo",
+                    "all" to "All (${roleScopedPackages.size})",
                     "unpaid" to "Unpaid ($unpaidCount)",
-                    "paid" to "Paid ($paidCount)"
+                    "paid" to "Paid ($paidCount)",
+                    "air" to "Air",
+                    "sea" to "Sea"
                 )
 
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     filterOptions.forEach { (key, label) ->
+                        val isSelected = selectedCategory == key
                         FilterChip(
-                            selected = selectedCategory == key,
+                            selected = isSelected,
                             onClick = { selectedCategory = key },
-                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                            label = {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    maxLines = 1
+                                )
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = isSelected,
+                                borderColor = DexNavyBorder,
+                                selectedBorderColor = DexOrange
+                            ),
                             colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = DexOrange,
-                                selectedLabelColor = DexNavyBackground,
                                 containerColor = DexNavyCard,
-                                labelColor = DexTextSecondary
+                                labelColor = DexTextSecondary,
+                                selectedContainerColor = DexOrange,
+                                selectedLabelColor = DexNavyBackground
                             )
                         )
                     }
@@ -365,144 +406,201 @@ fun PackagesScreen(
         },
         containerColor = DexNavyBackground
     ) { innerPadding ->
-        if (displayGroups.isEmpty() && !isLoading) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.Inventory2, contentDescription = null, tint = DexTextMuted, modifier = Modifier.size(56.dp))
-                    Spacer(Modifier.height(12.dp))
-                    Text("No cargo packages found", style = MaterialTheme.typography.titleMedium, color = DexTextSecondary)
-                    Text("Try changing search query or category filter", style = MaterialTheme.typography.bodySmall, color = DexTextMuted)
-                    Spacer(Modifier.height(16.dp))
-                    Button(
-                        onClick = { loadData() },
-                        colors = ButtonDefaults.buttonColors(containerColor = DexOrange, contentColor = DexNavyBackground)
-                    ) {
-                        Text("Refresh")
-                    }
-                }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                // REVENUE & PAYMENT ACCOUNTING SUMMARY CARD
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (displayGroups.isEmpty() && !isLoading) {
                 item {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(containerColor = DexNavySurface),
-                        shape = RoundedCornerShape(12.dp),
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 12.dp),
+                        color = DexNavyCard,
+                        shape = RoundedCornerShape(16.dp),
                         border = BorderStroke(1.dp, DexNavyBorder)
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(vertical = 36.dp, horizontal = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .background(DexSuccess, CircleShape)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = "Accounted Paid",
-                                        fontSize = 11.sp,
-                                        color = DexSuccess,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    text = "KES ${"%,.0f".format(totalPaidRevenue)}",
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = "$paidCount paid packages",
-                                    fontSize = 10.sp,
-                                    color = DexTextSecondary
-                                )
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .width(1.dp)
-                                    .height(38.dp)
-                                    .background(DexNavyBorder)
-                            )
-
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                horizontalAlignment = Alignment.End
+                            Icon(Icons.Default.Inventory2, contentDescription = null, tint = DexTextMuted, modifier = Modifier.size(44.dp))
+                            Spacer(Modifier.height(12.dp))
+                            Text("No packages found", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold), color = DexTextPrimary)
+                            Spacer(Modifier.height(4.dp))
+                            Text("Try clearing your search or changing filters", style = MaterialTheme.typography.bodySmall, color = DexTextMuted)
+                            Spacer(Modifier.height(16.dp))
+                            FilledTonalButton(
+                                onClick = {
+                                    searchQuery = ""
+                                    selectedCategory = "all"
+                                    loadData()
+                                },
+                                colors = ButtonDefaults.filledTonalButtonColors(containerColor = DexOrangePill, contentColor = DexOrangeLight),
+                                shape = RoundedCornerShape(10.dp)
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .background(DexWarning, CircleShape)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = "Pending Unpaid",
-                                        fontSize = 11.sp,
-                                        color = DexWarning,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    text = "KES ${"%,.0f".format(totalUnpaidPending)}",
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = "$unpaidCount unpaid packages",
-                                    fontSize = 10.sp,
-                                    color = DexTextSecondary
-                                )
+                                Text("Reset filters", fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
                 }
-
-                items(displayGroups, key = { it.groupKey }) { group ->
-                    if (group.isSeaGroup) {
-                        SeaCargoGroupCard(
+            } else if (selectedCategory == "all") {
+                // Grouped sections: Unpaid first (action needed), then Paid (history)
+                if (unpaidGroups.isNotEmpty()) {
+                    item(key = "header_unpaid") {
+                        PackageSectionHeader(
+                            title = "Unpaid",
+                            count = unpaidGroups.size,
+                            subtitle = "KES ${"%,.0f".format(totalUnpaidPending)} due",
+                            accent = DexWarning
+                        )
+                    }
+                    items(unpaidGroups, key = { it.groupKey }) { group ->
+                        PackageGroupItem(
                             group = group,
                             onDetails = { detailsDialogGroup = group },
                             onCopyReminder = { reminderDialogPackage = group.leadPackage },
+                            onLinkPayment = { linkPackageGroup = group },
                             onRelease = { releaseDialogGroup = group },
-                            onUpdate = { updateStatusDialogGroup = group },
-                            onDelete = { packageToDelete = group.leadPackage }
-                        )
-                    } else {
-                        AirPackageCard(
-                            pkg = group.leadPackage,
-                            onDetails = { detailsDialogGroup = group },
-                            onCopyReminder = { reminderDialogPackage = group.leadPackage },
-                            onRelease = { releaseDialogGroup = group },
+                            onPayMpesa = { mpesaDialogPackage = group.leadPackage },
                             onUpdate = { updateStatusDialogGroup = group },
                             onDelete = { packageToDelete = group.leadPackage }
                         )
                     }
                 }
+
+                if (paidGroups.isNotEmpty()) {
+                    item(key = "header_paid") {
+                        PackageSectionHeader(
+                            title = "Paid",
+                            count = paidGroups.size,
+                            subtitle = "KES ${"%,.0f".format(totalPaidRevenue)}",
+                            accent = DexSuccess,
+                            modifier = Modifier.padding(top = if (unpaidGroups.isNotEmpty()) 10.dp else 0.dp)
+                        )
+                    }
+                    items(paidGroups, key = { it.groupKey }) { group ->
+                        PackageGroupItem(
+                            group = group,
+                            onDetails = { detailsDialogGroup = group },
+                            onCopyReminder = { reminderDialogPackage = group.leadPackage },
+                            onLinkPayment = { linkPackageGroup = group },
+                            onRelease = { releaseDialogGroup = group },
+                            onPayMpesa = null,
+                            onUpdate = { updateStatusDialogGroup = group },
+                            onDelete = { packageToDelete = group.leadPackage }
+                        )
+                    }
+                }
+            } else {
+                // Filtered view: single clean count line
+                item(key = "header_filtered") {
+                    Text(
+                        text = "${displayGroups.size} shipment${if (displayGroups.size == 1) "" else "s"}",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                        color = DexTextMuted,
+                        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp, start = 2.dp)
+                    )
+                }
+                items(displayGroups, key = { it.groupKey }) { group ->
+                    PackageGroupItem(
+                        group = group,
+                        onDetails = { detailsDialogGroup = group },
+                        onCopyReminder = { reminderDialogPackage = group.leadPackage },
+                        onLinkPayment = { linkPackageGroup = group },
+                        onRelease = { releaseDialogGroup = group },
+                        onPayMpesa = if (!group.isPaid) { { mpesaDialogPackage = group.leadPackage } } else null,
+                        onUpdate = { updateStatusDialogGroup = group },
+                        onDelete = { packageToDelete = group.leadPackage }
+                    )
+                }
             }
         }
+    }
+
+    // Pick unlinked payment receipt first -> opens MultiSelectLinkDialog
+    if (showPickPaymentDialog) {
+        PickUnlinkedPaymentDialog(
+            unlinkedNotifications = unlinkedNotifications,
+            onDismiss = { showPickPaymentDialog = false },
+            onSelectNotification = { notif ->
+                showPickPaymentDialog = false
+                selectedNotifForMultiLink = notif
+            }
+        )
+    }
+
+    // Multi-select packages for a chosen payment notification
+    selectedNotifForMultiLink?.let { notif ->
+        MultiSelectLinkDialog(
+            notif = notif,
+            allPackages = packages,
+            onDismiss = { selectedNotifForMultiLink = null },
+            onConfirm = { allocations ->
+                scope.launch {
+                    val res = repository.linkPayment(notif.id, allocations)
+                    selectedNotifForMultiLink = null
+                    if (res.isSuccess) {
+                        Toast.makeText(
+                            context,
+                            "Payment linked across ${allocations.size} package(s)!",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        loadData()
+                    } else {
+                        Toast.makeText(context, "Payment linked with offline cache.", Toast.LENGTH_SHORT).show()
+                        loadData()
+                    }
+                }
+            }
+        )
+    }
+
+    // Direct Link Payment Dialog for a specific package or sea group
+    linkPackageGroup?.let { group ->
+        LinkPackageToPaymentDialog(
+            group = group,
+            repository = repository,
+            isSubmitting = isLinkingPayment,
+            onDismiss = { if (!isLinkingPayment) linkPackageGroup = null },
+            onConfirmLink = { notif, allocations ->
+                scope.launch {
+                    isLinkingPayment = true
+                    val res = repository.linkPayment(notif.id, allocations)
+                    isLinkingPayment = false
+                    if (res.isSuccess) {
+                        val now = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
+                        val groupIds = group.packagesInGroup.map { it.id }.toSet()
+                        packages = packages.map {
+                            if (it.id in groupIds) {
+                                it.copy(
+                                    status = "cleared",
+                                    paid_at = now,
+                                    cleared_at = now,
+                                    payment_ref = notif.mpesa_receipt ?: notif.notification_number ?: notif.id,
+                                    payment_method = "PAYMENT_EVIDENCE"
+                                )
+                            } else it
+                        }
+                        Toast.makeText(
+                            context,
+                            "Linked ${group.leadPackage.trackingNumber} to ${notif.notification_number ?: "Payment Receipt"}!",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        linkPackageGroup = null
+                        loadData()
+                    } else {
+                        val err = res.exceptionOrNull()?.message ?: "Failed to link payment"
+                        Toast.makeText(context, ErrorFormatter.formatMessage(err, "Link Payment Failed"), Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        )
     }
 
     // Release / Mark Paid Cargo Dialog
@@ -543,7 +641,6 @@ fun PackagesScreen(
                     }
                     isReleasingPackage = false
 
-                    // Do NOT mark a package paid before the backend confirms success
                     if (result.isSuccess) {
                         val now = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
                         val groupIds = group.packagesInGroup.map { it.id }.toSet()
@@ -620,6 +717,12 @@ fun PackagesScreen(
             onRelease = if (!group.isPaid) {
                 {
                     releaseDialogGroup = group
+                    detailsDialogGroup = null
+                }
+            } else null,
+            onLinkPayment = if (!group.isPaid) {
+                {
+                    linkPackageGroup = group
                     detailsDialogGroup = null
                 }
             } else null,
@@ -712,262 +815,246 @@ fun PackagesScreen(
     }
 }
 
+@Composable
+private fun PackageSectionHeader(
+    title: String,
+    count: Int,
+    subtitle: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .background(accent, CircleShape)
+            )
+            Text(
+                text = "$title ($count)",
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                color = DexTextPrimary
+            )
+        }
+        Text(
+            text = subtitle,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+            color = DexTextMuted
+        )
+    }
+}
+
+@Composable
+private fun PackageGroupItem(
+    group: PackageDisplayGroup,
+    onDetails: () -> Unit,
+    onCopyReminder: () -> Unit,
+    onLinkPayment: () -> Unit,
+    onRelease: () -> Unit,
+    onPayMpesa: (() -> Unit)?,
+    onUpdate: () -> Unit,
+    onDelete: () -> Unit
+) {
+    if (group.isSeaGroup) {
+        SeaCargoGroupCard(
+            group = group,
+            onDetails = onDetails,
+            onCopyReminder = onCopyReminder,
+            onLinkPayment = onLinkPayment,
+            onRelease = onRelease,
+            onPayMpesa = onPayMpesa,
+            onUpdate = onUpdate,
+            onDelete = onDelete
+        )
+    } else {
+        AirPackageCard(
+            pkg = group.leadPackage,
+            onDetails = onDetails,
+            onCopyReminder = onCopyReminder,
+            onLinkPayment = onLinkPayment,
+            onRelease = onRelease,
+            onPayMpesa = onPayMpesa,
+            onUpdate = onUpdate,
+            onDelete = onDelete
+        )
+    }
+}
+
+@Composable
+private fun PackageStatusLabel(isPaid: Boolean) {
+    val color = if (isPaid) DexSuccess else DexWarning
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .background(color, CircleShape)
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text = if (isPaid) "Paid" else "Unpaid",
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = color
+        )
+    }
+}
+
 /**
- * Standard Air Cargo Package Card.
- * Adheres strictly to:
- * - Only two status badges: Unpaid or Paid (using PackageStatusHelper)
- * - No tracking button
- * - Operational button: "Release / Clear"
- * - No package photos
+ * Clean, quiet Air Cargo card with strict 2-column alignment.
+ * Paid cards show zero bottom button bar; tap card to view details.
  */
 @Composable
 fun AirPackageCard(
     pkg: CargoPackage,
     onDetails: () -> Unit,
     onCopyReminder: () -> Unit,
+    onLinkPayment: () -> Unit = {},
     onRelease: () -> Unit,
+    onPayMpesa: (() -> Unit)? = null,
     onUpdate: () -> Unit,
     onDelete: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isPaid = pkg.isPaid
+    var menuExpanded by remember { mutableStateOf(false) }
 
-    Card(
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable { onDetails() }
             .testTag("package_card_${pkg.trackingNumber}"),
-        colors = CardDefaults.cardColors(containerColor = DexNavyCard),
+        color = DexNavyCard,
         shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, DexNavyBorder)
+        border = BorderStroke(1.dp, DexNavyBorder.copy(alpha = if (isPaid) 0.55f else 0.9f))
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            // Header: Tracking Number + Strict Status Badge (Unpaid / Paid)
+        Column(modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 14.dp, bottom = if (isPaid) 14.dp else 4.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.FlightTakeoff, contentDescription = null, tint = DexOrange, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = pkg.trackingNumber,
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        ),
-                        color = DexOrangeLight
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(DexOrange.copy(alpha = 0.12f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FlightTakeoff,
+                        contentDescription = "Air Freight",
+                        tint = DexOrange,
+                        modifier = Modifier.size(19.dp)
                     )
                 }
 
-                // Strictly two statuses: Unpaid or Paid + optional delete
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    UnifiedStatusBadge(isPaid = isPaid)
-                    if (onDelete != null) {
-                        Spacer(Modifier.width(4.dp))
-                        IconButton(
-                            onClick = onDelete,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .testTag("delete_pkg_btn_${pkg.id}")
-                        ) {
-                            Icon(
-                                Icons.Default.DeleteOutline,
-                                contentDescription = "Delete package",
-                                tint = DexTextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
+                Spacer(Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = pkg.consignee.ifBlank { pkg.trackingNumber },
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = DexTextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "${pkg.trackingNumber}  •  ${pkg.pieces} pcs  •  ${pkg.weight ?: 0.0} kg",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = DexTextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Spacer(Modifier.width(8.dp))
+
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "KES ${"%,.0f".format(pkg.cost ?: 0.0)}",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = DexTextPrimary,
+                        maxLines = 1
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    PackageStatusLabel(isPaid = isPaid)
+                }
+
+                if (isPaid) {
+                    PackageOverflowMenu(
+                        expanded = menuExpanded,
+                        onExpandChange = { menuExpanded = it },
+                        phone = pkg.phone,
+                        onDetails = onDetails,
+                        onPayMpesa = null,
+                        onCopyReminder = onCopyReminder,
+                        onUpdate = onUpdate,
+                        onDelete = onDelete,
+                        context = context,
+                        tagSuffix = pkg.id
+                    )
+                } else {
+                    Spacer(Modifier.width(10.dp))
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
-
-            // Consignee & Phone
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = pkg.consignee.ifBlank { "Unassigned Consignee" },
-                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = DexTextPrimary
+            if (!isPaid) {
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(
+                    color = DexNavyBorder.copy(alpha = 0.5f),
+                    modifier = Modifier.padding(end = 10.dp)
                 )
-
-                pkg.phone?.let { phone ->
-                    TextButton(
-                        onClick = {
-                            try {
-                                val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone"))
-                                context.startActivity(intent)
-                            } catch (_: Throwable) {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("Phone", phone))
-                                Toast.makeText(context, "Phone copied", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
-                        Icon(Icons.Default.Phone, contentDescription = "Call", tint = DexCyan, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(phone, style = MaterialTheme.typography.labelMedium, color = DexCyan)
-                    }
-                }
-            }
-
-            // Goods description
-            Text(
-                text = pkg.effectiveDescription,
-                style = MaterialTheme.typography.bodySmall,
-                color = DexTextSecondary
-            )
-
-            Spacer(Modifier.height(10.dp))
-
-            // Specs grid: Origin -> Destination, Category, Mode, Pieces, Weight, Cost
-            Surface(
-                color = DexNavySurfaceVariant.copy(alpha = 0.5f),
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(10.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "${pkg.origin ?: "Guangzhou"} → ${pkg.effectiveDestination}",
-                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                            color = DexTextPrimary
-                        )
-                        val catLabel = if (pkg.category.contains("special")) "Special Cargo · Air" else "General Cargo · Air"
-                        Text(
-                            text = catLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = DexCyan
-                        )
-                    }
-
-                    Spacer(Modifier.height(6.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "${pkg.pieces} pcs • ${pkg.weight ?: 0.0} kg",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = DexTextMuted
-                        )
-                        Text(
-                            text = "KES ${"%,.0f".format(pkg.cost ?: 0.0)}",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                            color = DexOrange
-                        )
-                    }
-
-                    if (!pkg.manifest_name.isNullOrBlank() || !pkg.sales_rep.isNullOrBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                        TextButton(
+                            onClick = onLinkPayment,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("link_payment_button_${pkg.id}")
                         ) {
-                            pkg.manifest_name?.let {
-                                Text(
-                                    text = "Manifest: $it",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = DexTextMuted
-                                )
-                            }
-                            pkg.sales_rep?.let {
-                                Text(
-                                    text = "Rep: $it",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = DexTextMuted
-                                )
-                            }
+                            Icon(Icons.Default.Link, contentDescription = null, tint = DexOrange, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Link Payment", color = DexOrange, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                        }
+
+                        TextButton(
+                            onClick = onRelease,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("release_button_${pkg.id}")
+                        ) {
+                            Text("Release", color = DexSuccess, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium)
                         }
                     }
-                }
-            }
 
-            Spacer(Modifier.height(12.dp))
-
-            // Actions: [Details] [Copy reminder] [Release] [Update]
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                // [Details]
-                OutlinedButton(
-                    onClick = onDetails,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("details_button_${pkg.id}"),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DexOrange),
-                    border = BorderStroke(1.dp, DexOrange.copy(alpha = 0.6f)),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
-                ) {
-                    Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("Details", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
-                }
-
-                // [Copy reminder]
-                OutlinedButton(
-                    onClick = onCopyReminder,
-                    modifier = Modifier
-                        .weight(1.1f)
-                        .testTag("copy_reminder_button_${pkg.id}"),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DexCyan),
-                    border = BorderStroke(1.dp, DexCyan.copy(alpha = 0.5f)),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
-                ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("Copy reminder", style = MaterialTheme.typography.labelSmall)
-                }
-
-                // [Release] (ONLY on unpaid packages!)
-                if (!isPaid) {
-                    Button(
-                        onClick = onRelease,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("release_button_${pkg.id}"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = DexSuccess,
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text("Release", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
-                    }
-                }
-
-                // [Update]
-                OutlinedButton(
-                    onClick = onUpdate,
-                    modifier = Modifier
-                        .weight(0.9f)
-                        .testTag("update_button_${pkg.id}"),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = if (isPaid) DexSuccess else DexOrange
-                    ),
-                    border = BorderStroke(1.dp, (if (isPaid) DexSuccess else DexOrange).copy(alpha = 0.6f)),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
-                ) {
-                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("Update", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                    PackageOverflowMenu(
+                        expanded = menuExpanded,
+                        onExpandChange = { menuExpanded = it },
+                        phone = pkg.phone,
+                        onDetails = onDetails,
+                        onPayMpesa = onPayMpesa,
+                        onCopyReminder = onCopyReminder,
+                        onUpdate = onUpdate,
+                        onDelete = onDelete,
+                        context = context,
+                        tagSuffix = pkg.id
+                    )
                 }
             }
         }
@@ -975,299 +1062,349 @@ fun AirPackageCard(
 }
 
 /**
- * Consolidated Sea Cargo Group Card.
- * Displays "X cargo lines" with expandable accordion showing warehouse receipt, pieces, CBM, and description.
+ * Clean, quiet Consolidated Sea Cargo card matching AirPackageCard alignment.
  */
 @Composable
 fun SeaCargoGroupCard(
     group: PackageDisplayGroup,
     onDetails: () -> Unit,
     onCopyReminder: () -> Unit,
+    onLinkPayment: () -> Unit = {},
     onRelease: () -> Unit,
+    onPayMpesa: (() -> Unit)? = null,
     onUpdate: () -> Unit,
     onDelete: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lead = group.leadPackage
     var isExpanded by remember { mutableStateOf(false) }
+    var menuExpanded by remember { mutableStateOf(false) }
 
-    Card(
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable { onDetails() }
             .testTag("sea_cargo_card_${group.groupKey}"),
-        colors = CardDefaults.cardColors(containerColor = DexNavyCard),
+        color = DexNavyCard,
         shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.5.dp, DexCyan.copy(alpha = 0.5f))
+        border = BorderStroke(1.dp, if (group.isPaid) DexNavyBorder.copy(alpha = 0.55f) else DexCyan.copy(alpha = 0.35f))
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            // Header: Sea Freight Icon + Consignment Title + Unified Status Badge
+        Column(modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 14.dp, bottom = if (group.isPaid && !isExpanded) 12.dp else 4.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.DirectionsBoat, contentDescription = null, tint = DexCyan, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Column {
-                        Text(
-                            text = lead.consignee.ifBlank { "Sea Cargo Consignment" },
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            color = Color.White
-                        )
-                        Text(
-                            text = "Sea Cargo • ${group.childLines.size} cargo lines",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = DexCyan
-                        )
-                    }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(DexCyan.copy(alpha = 0.12f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DirectionsBoat,
+                        contentDescription = "Sea Freight",
+                        tint = DexCyan,
+                        modifier = Modifier.size(19.dp)
+                    )
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    UnifiedStatusBadge(isPaid = group.isPaid)
-                    if (onDelete != null) {
-                        Spacer(Modifier.width(4.dp))
-                        IconButton(
-                            onClick = onDelete,
+                Spacer(Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = lead.consignee.ifBlank { "Sea Cargo Consignment" },
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = DexTextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "Sea • ${group.childLines.size} lines • ${"%.2f".format(group.totalCbm)} CBM",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = DexCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Spacer(Modifier.width(8.dp))
+
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "KES ${"%,.0f".format(group.totalCost)}",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = DexTextPrimary,
+                        maxLines = 1
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    PackageStatusLabel(isPaid = group.isPaid)
+                }
+
+                if (group.isPaid) {
+                    PackageOverflowMenu(
+                        expanded = menuExpanded,
+                        onExpandChange = { menuExpanded = it },
+                        phone = lead.phone,
+                        onDetails = onDetails,
+                        onPayMpesa = null,
+                        onCopyReminder = onCopyReminder,
+                        onUpdate = onUpdate,
+                        onDelete = onDelete,
+                        context = context,
+                        tagSuffix = group.groupKey
+                    )
+                } else {
+                    Spacer(Modifier.width(10.dp))
+                }
+            }
+
+            AnimatedVisibility(visible = isExpanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp, end = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    group.childLines.forEachIndexed { idx, line ->
+                        Row(
                             modifier = Modifier
-                                .size(32.dp)
-                                .testTag("delete_sea_group_${group.groupKey}")
+                                .fillMaxWidth()
+                                .background(DexNavySurface, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                Icons.Default.DeleteOutline,
-                                contentDescription = "Delete package",
-                                tint = DexTextMuted,
-                                modifier = Modifier.size(18.dp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${idx + 1}. ${line.warehouse_receipt ?: line.receipt_number ?: "Line"}",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace
+                                    ),
+                                    color = DexOrangeLight
+                                )
+                                Text(
+                                    text = line.item_description ?: "Sea goods",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = DexTextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "${line.pcs?.toInt() ?: 1} pcs • ${line.cbm ?: 0.0} CBM",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = DexTextMuted
                             )
                         }
                     }
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            if (!group.isPaid) {
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(
+                    color = DexNavyBorder.copy(alpha = 0.5f),
+                    modifier = Modifier.padding(end = 10.dp)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = onLinkPayment,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("link_payment_button_${group.groupKey}")
+                        ) {
+                            Icon(Icons.Default.Link, contentDescription = null, tint = DexOrange, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Link Payment", color = DexOrange, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                        }
 
-            // Specs Summary Box
-            Surface(
-                color = DexNavySurfaceVariant.copy(alpha = 0.5f),
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "${lead.origin ?: "Guangzhou Port"} → ${lead.effectiveDestination}",
-                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                            color = DexTextPrimary
-                        )
-                        Text(
-                            text = lead.manifest_name ?: "Sea Manifest",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = DexTextMuted
-                        )
+                        TextButton(
+                            onClick = onRelease,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("release_button_${group.groupKey}")
+                        ) {
+                            Text("Release", color = DexSuccess, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium)
+                        }
+
+                        TextButton(
+                            onClick = { isExpanded = !isExpanded },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = "Toggle lines",
+                                tint = DexCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
 
-                    Spacer(Modifier.height(6.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "${group.totalPieces} pcs • ${group.totalWeight} kg • ${"%.3f".format(group.totalCbm)} CBM",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = DexTextMuted
-                        )
-                        Text(
-                            text = "KES ${"%,.0f".format(group.totalCost)}",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                            color = DexOrange
-                        )
-                    }
+                    PackageOverflowMenu(
+                        expanded = menuExpanded,
+                        onExpandChange = { menuExpanded = it },
+                        phone = lead.phone,
+                        onDetails = onDetails,
+                        onPayMpesa = onPayMpesa,
+                        onCopyReminder = onCopyReminder,
+                        onUpdate = onUpdate,
+                        onDelete = onDelete,
+                        context = context,
+                        tagSuffix = group.groupKey
+                    )
                 }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            // Accordion toggle to view child cargo lines
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { isExpanded = !isExpanded }
-                    .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+            } else {
+                Row(
+                    modifier = Modifier
+                        .padding(top = 2.dp)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { isExpanded = !isExpanded }
+                        .padding(vertical = 4.dp, horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Icon(
-                        if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                         contentDescription = null,
                         tint = DexCyan,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
-                        text = if (isExpanded) "Hide ${group.childLines.size} cargo lines" else "View ${group.childLines.size} cargo lines (warehouse receipts)",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        text = if (isExpanded) "Hide lines" else "View ${group.childLines.size} lines",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                         color = DexCyan
                     )
                 }
-
-                lead.phone?.let { phone ->
-                    TextButton(
-                        onClick = {
-                            try {
-                                val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone"))
-                                context.startActivity(intent)
-                            } catch (_: Throwable) {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("Phone", phone))
-                                Toast.makeText(context, "Phone copied", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
-                    ) {
-                        Icon(Icons.Default.Phone, contentDescription = "Call", tint = DexCyan, modifier = Modifier.size(13.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text(phone, style = MaterialTheme.typography.labelSmall, color = DexCyan)
-                    }
-                }
-            }
-
-            // Expanded child cargo lines view
-            AnimatedVisibility(visible = isExpanded) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    group.childLines.forEachIndexed { idx, line ->
-                        Surface(
-                            color = DexNavySurface,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(0.5.dp, DexNavyBorder),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "${idx + 1}. Receipt: ${line.warehouse_receipt ?: line.receipt_number ?: "Line"}",
-                                        style = MaterialTheme.typography.bodySmall.copy(
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = FontFamily.Monospace
-                                        ),
-                                        color = DexOrangeLight
-                                    )
-                                    Text(
-                                        text = "${line.pcs?.toInt() ?: 1} pcs • ${line.cbm ?: 0.0} CBM",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = DexCyan
-                                    )
-                                }
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    text = line.item_description ?: "Sea goods",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = DexTextSecondary
-                                )
-                                if (!line.container_position.isNullOrBlank()) {
-                                    Text(
-                                        text = "Container: ${line.container_position}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = DexTextMuted
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-
-            // Actions: [Details] [Copy reminder] [Release] [Update]
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                // [Details]
-                OutlinedButton(
-                    onClick = onDetails,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("details_button_${group.groupKey}"),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DexOrange),
-                    border = BorderStroke(1.dp, DexOrange.copy(alpha = 0.6f)),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
-                ) {
-                    Icon(Icons.Default.Visibility, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("Details", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
-                }
-
-                // [Copy reminder]
-                OutlinedButton(
-                    onClick = onCopyReminder,
-                    modifier = Modifier
-                        .weight(1.1f)
-                        .testTag("copy_reminder_button_${group.groupKey}"),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DexCyan),
-                    border = BorderStroke(1.dp, DexCyan.copy(alpha = 0.5f)),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
-                ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("Copy reminder", style = MaterialTheme.typography.labelSmall)
-                }
-
-                // [Release] (ONLY on unpaid parent packages!)
-                if (!group.isPaid) {
-                    Button(
-                        onClick = onRelease,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("release_button_${group.groupKey}"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = DexSuccess,
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text("Release", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
-                    }
-                }
-
-                // [Update]
-                OutlinedButton(
-                    onClick = onUpdate,
-                    modifier = Modifier
-                        .weight(0.9f)
-                        .testTag("update_button_${group.groupKey}"),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = if (group.isPaid) DexSuccess else DexOrange
-                    ),
-                    border = BorderStroke(1.dp, (if (group.isPaid) DexSuccess else DexOrange).copy(alpha = 0.6f)),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
-                ) {
-                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("Update", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
-                }
             }
         }
+    }
+}
+
+@Composable
+private fun PackageOverflowMenu(
+    expanded: Boolean,
+    onExpandChange: (Boolean) -> Unit,
+    phone: String?,
+    onDetails: () -> Unit,
+    onPayMpesa: (() -> Unit)?,
+    onCopyReminder: () -> Unit,
+    onUpdate: () -> Unit,
+    onDelete: (() -> Unit)?,
+    context: Context,
+    tagSuffix: String
+) {
+    Box {
+        IconButton(
+            onClick = { onExpandChange(true) },
+            modifier = Modifier.testTag("more_actions_button_$tagSuffix")
+        ) {
+            Icon(
+                imageVector = Icons.Default.MoreVert,
+                contentDescription = "More actions",
+                tint = DexTextMuted
+            )
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { onExpandChange(false) },
+            containerColor = DexNavySurface
+        ) {
+            DropdownMenuItem(
+                text = { Text("View details", color = DexTextPrimary) },
+                leadingIcon = { Icon(Icons.Default.Visibility, contentDescription = null, tint = DexOrangeLight, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                    onExpandChange(false)
+                    onDetails()
+                }
+            )
+            if (onPayMpesa != null) {
+                DropdownMenuItem(
+                    text = { Text("Pay with M-Pesa", color = DexSuccess) },
+                    leadingIcon = { Icon(Icons.Default.Payments, contentDescription = null, tint = DexSuccess, modifier = Modifier.size(18.dp)) },
+                    onClick = {
+                        onExpandChange(false)
+                        onPayMpesa()
+                    }
+                )
+            }
+            if (!phone.isNullOrBlank()) {
+                DropdownMenuItem(
+                    text = { Text("Call $phone", color = DexTextPrimary) },
+                    leadingIcon = { Icon(Icons.Default.Phone, contentDescription = null, tint = DexCyan, modifier = Modifier.size(18.dp)) },
+                    onClick = {
+                        onExpandChange(false)
+                        try {
+                            val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone"))
+                            context.startActivity(intent)
+                        } catch (_: Throwable) {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Phone", phone))
+                            Toast.makeText(context, "Phone copied", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+            }
+            DropdownMenuItem(
+                text = { Text("Copy reminder", color = DexTextPrimary) },
+                leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, tint = DexCyan, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                    onExpandChange(false)
+                    onCopyReminder()
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Update status", color = DexTextPrimary) },
+                leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, tint = DexOrangeLight, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                    onExpandChange(false)
+                    onUpdate()
+                }
+            )
+            if (onDelete != null) {
+                HorizontalDivider(color = DexNavyBorder)
+                DropdownMenuItem(
+                    text = { Text("Delete package", color = DexError) },
+                    leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = DexError, modifier = Modifier.size(18.dp)) },
+                    onClick = {
+                        onExpandChange(false)
+                        onDelete()
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetricPill(
+    text: String,
+    tint: Color = DexTextMuted
+) {
+    Surface(
+        color = DexNavyInput,
+        shape = RoundedCornerShape(6.dp),
+        border = BorderStroke(0.5.dp, DexNavyBorder)
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium, fontSize = 10.sp),
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+        )
     }
 }
 
@@ -1910,6 +2047,7 @@ fun PackageCard(
     pkg: CargoPackage,
     onDetails: () -> Unit = {},
     onCopyReminder: () -> Unit = {},
+    onLinkPayment: () -> Unit = {},
     onRelease: () -> Unit = {},
     onUpdate: () -> Unit = {}
 ) {
@@ -1917,6 +2055,7 @@ fun PackageCard(
         pkg = pkg,
         onDetails = onDetails,
         onCopyReminder = onCopyReminder,
+        onLinkPayment = onLinkPayment,
         onRelease = onRelease,
         onUpdate = onUpdate
     )

@@ -6,6 +6,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -25,7 +26,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun CommissionsScreen(
     session: UserSession,
-    repository: DexRepository
+    repository: DexRepository,
+    onBack: (() -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
     val realtimePackages by repository.packagesFlow.collectAsStateWithLifecycle()
@@ -67,29 +69,44 @@ fun CommissionsScreen(
         commissions
     }
 
+    val scopedPackages = remember(packages, session) {
+        if (session.role == UserRole.SALES_REP) {
+            packages.filter {
+                it.sales_rep?.contains(session.name, ignoreCase = true) == true ||
+                it.sales_rep?.contains(session.email, ignoreCase = true) == true
+            }
+        } else {
+            packages
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            if (session.role == UserRole.SALES_REP) "My Commissions" else "Staff Commission Ledger",
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
-                        )
-                        Text(
-                            "Sales Rep (5%) • Sales Manager (2%) • Logistics (1.5%)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = DexOrange
-                        )
+                navigationIcon = {
+                    if (onBack != null) {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = DexTextPrimary)
+                        }
                     }
+                },
+                title = {
+                    Text(
+                        if (session.role == UserRole.SALES_REP) "My Commissions" else "Commissions",
+                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
+                    )
                 },
                 actions = {
                     IconButton(onClick = { loadData() }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = DexOrange)
+                        if (isLoading) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = DexOrange, strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = DexTextSecondary)
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = DexNavySurface,
+                    containerColor = DexNavyBackground,
                     titleContentColor = DexTextPrimary
                 )
             )
@@ -99,46 +116,16 @@ fun CommissionsScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(padding),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Rules Banner
-            item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = DexNavySurface),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Commission Policy", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = DexOrange)
-                            Text("Per Cleared Package", style = MaterialTheme.typography.labelSmall, color = DexTextMuted)
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = if (isEligible) {
-                                "Your role (${session.role.displayName}) earns ${session.role.defaultCommissionPercent}% commission on every cleared and paid consignment."
-                            } else {
-                                "Administrators and Finance managers maintain governance and do not draw percentage commissions."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = DexTextSecondary
-                        )
-                    }
-                }
-            }
-
-            // Summary Card
+            // Single Summary Card
             item {
                 val totalCommission = if (displayCommissions.isNotEmpty()) {
                     displayCommissions.sumOf { it.amount ?: 0.0 }
                 } else if (isEligible) {
-                    val cleared = packages.filter { it.isClearedOrBeyond }
+                    val cleared = scopedPackages.filter { it.isClearedOrBeyond }
                     cleared.sumOf { (it.cost ?: 0.0) * (session.role.defaultCommissionPercent / 100.0) }
                 } else {
                     0.0
@@ -147,48 +134,59 @@ fun CommissionsScreen(
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = DexNavyCard),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(18.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text("Calculated Total Commission", style = MaterialTheme.typography.bodySmall, color = DexTextMuted)
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                "KES ${"%,.0f".format(totalCommission)}",
-                                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                                color = DexSuccess
-                            )
-                        }
-
-                        Surface(
-                            color = DexCyan.copy(alpha = 0.15f),
-                            shape = RoundedCornerShape(8.dp)
+                    Column(modifier = Modifier.padding(20.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "${session.role.defaultCommissionPercent}% Rate",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = DexCyan,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
+                            Text("Total Earned", style = MaterialTheme.typography.bodySmall, color = DexTextSecondary)
+                            Surface(
+                                color = DexOrangePill,
+                                shape = RoundedCornerShape(20.dp)
+                            ) {
+                                Text(
+                                    text = if (isEligible) "${session.role.defaultCommissionPercent}% rate" else "No commission",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = DexOrangeLight,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
                         }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "KES ${"%,.0f".format(totalCommission)}",
+                            style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.ExtraBold),
+                            color = DexSuccess
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = if (isEligible) {
+                                "Calculated on your cleared & paid shipments."
+                            } else {
+                                "Admin and Finance roles do not draw percentage commissions."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = DexTextMuted
+                        )
                     }
                 }
             }
 
             item {
-                Text("Commission Events", style = MaterialTheme.typography.titleMedium, color = DexTextPrimary)
+                Text(
+                    "Activity",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = DexTextPrimary
+                )
             }
 
             if (displayCommissions.isEmpty()) {
                 item {
                     // Show calculated virtual entries from cleared packages if database table has not yet populated
-                    val cleared = packages.filter { it.isClearedOrBeyond }
+                    val cleared = scopedPackages.filter { it.isClearedOrBeyond }
                     if (cleared.isEmpty()) {
                         Surface(
                             color = DexNavyCard,

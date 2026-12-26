@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
@@ -33,10 +34,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.DexRepository
 import com.example.data.InboundWatchPackage
 import com.example.domain.TrackingResponse
 import com.example.ui.components.AppErrorBanner
+import com.example.ui.components.DexSearchBar
 import com.example.ui.theme.*
 import com.example.util.ErrorFormatter
 import kotlinx.coroutines.launch
@@ -49,6 +52,7 @@ fun TrackingScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val knownPackages by repository.packagesFlow.collectAsStateWithLifecycle()
     var trackingNumber by remember { mutableStateOf(initialTrackingNumber) }
     var trackingResult by remember { mutableStateOf<TrackingResponse?>(null) }
     var trackingError by remember { mutableStateOf<String?>(null) }
@@ -57,6 +61,7 @@ fun TrackingScreen(
     // In-app carrier telematics webview state
     var activeWebViewUrl by remember { mutableStateOf<String?>(null) }
     var activeWebViewTitle by remember { mutableStateOf("") }
+    var webViewProgress by remember { mutableStateOf(0) }
 
     // Inbound Watchlist state (pre-arrivals in China)
     var inboundWatchlist by remember { mutableStateOf<List<InboundWatchPackage>>(emptyList()) }
@@ -107,25 +112,14 @@ fun TrackingScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.FlightTakeoff, contentDescription = null, tint = DexOrange, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "Inbound China Tracking",
-                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                                color = DexTextPrimary
-                            )
-                        }
-                        Text(
-                            text = "中国进港追踪 • Pre-Arrival China Couriers & Transit to Kenya",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = DexOrange
-                        )
-                    }
+                    Text(
+                        text = "Track Inbound",
+                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                        color = DexTextPrimary
+                    )
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = DexNavySurface,
+                    containerColor = DexNavyBackground,
                     titleContentColor = DexTextPrimary
                 )
             )
@@ -135,145 +129,80 @@ fun TrackingScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(padding),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Explanatory Banner clarifying warehouse vs inbound tracking
+            // Minimal Search Section
             item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = DexNavySurfaceVariant.copy(alpha = 0.5f)),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, DexCyan.copy(alpha = 0.3f))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Icon(Icons.Default.Info, contentDescription = null, tint = DexCyan, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Column {
-                            Text(
-                                text = "Inbound & Pre-Arrival Tracker",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = DexCyan
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = "Use this tab to track packages dispatched by Chinese suppliers or clients to our warehouse in China (Guangzhou, Yiwu, Shenzhen) or on flights to Kenya before arrival. Once a package is physically received in Nairobi, it is checked in under the Packages tab.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = DexTextSecondary,
-                                fontSize = 11.5.sp,
-                                lineHeight = 16.sp
-                            )
-                        }
-                    }
-                }
-            }
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Track China courier parcels or air waybills before Nairobi arrival.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = DexTextSecondary
+                    )
 
-            // Search Input Box
-            item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = DexNavySurface),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, DexNavyBorder)
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text(
-                            text = "Track Inbound China Shipment",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                            color = DexTextPrimary
-                        )
-                        Text(
-                            text = "Enter Chinese courier tracking # (SF Express, Cainiao, ZTO, YTO, EMS) or Air Waybill",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = DexTextMuted
-                        )
-
-                        Spacer(Modifier.height(10.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedTextField(
-                                value = trackingNumber,
-                                onValueChange = { trackingNumber = it },
-                                placeholder = { Text("e.g. SF5119513646363, LP005829104829...", color = DexTextMuted, fontSize = 13.sp) },
-                                singleLine = true,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = DexOrange,
-                                    unfocusedBorderColor = DexNavyBorder,
-                                    focusedTextColor = DexTextPrimary,
-                                    unfocusedTextColor = DexTextPrimary,
-                                    focusedContainerColor = DexNavyBackground,
-                                    unfocusedContainerColor = DexNavyBackground
-                                ),
-                                shape = RoundedCornerShape(10.dp),
-                                trailingIcon = {
-                                    if (trackingNumber.isNotEmpty()) {
-                                        IconButton(onClick = { trackingNumber = "" }) {
-                                            Icon(Icons.Default.Clear, contentDescription = "Clear", tint = DexTextMuted)
-                                        }
-                                    }
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("tracking_input")
-                            )
-
+                    DexSearchBar(
+                        query = trackingNumber,
+                        onQueryChange = { trackingNumber = it },
+                        placeholder = "Enter tracking # (e.g. SF5119513646363)",
+                        inputTestTag = "tracking_input",
+                        accentColor = DexCyan,
+                        onSearch = { runTrack(trackingNumber) },
+                        trailingContent = {
                             Button(
                                 onClick = { runTrack(trackingNumber) },
                                 enabled = !isLoading && trackingNumber.isNotBlank(),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = DexOrange,
-                                    contentColor = DexNavyBackground
+                                    contentColor = DexNavyBackground,
+                                    disabledContainerColor = DexNavySurfaceVariant,
+                                    disabledContentColor = DexTextMuted
                                 ),
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                                 modifier = Modifier
-                                    .height(54.dp)
+                                    .height(40.dp)
                                     .testTag("track_button")
                             ) {
                                 if (isLoading) {
-                                    CircularProgressIndicator(modifier = Modifier.size(20.dp), color = DexNavyBackground, strokeWidth = 2.dp)
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        color = DexNavyBackground,
+                                        strokeWidth = 2.dp
+                                    )
                                 } else {
-                                    Icon(Icons.Default.Search, contentDescription = "Track")
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Track", fontWeight = FontWeight.Bold)
+                                    Text("Track", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                 }
                             }
                         }
+                    )
 
-                        // Quick Sample tracker chips
-                        Spacer(Modifier.height(10.dp))
+                    val recentPackages = remember(knownPackages) {
+                        knownPackages
+                            .filter { it.trackingNumber.isNotBlank() }
+                            .take(5)
+                    }
+                    if (recentPackages.isNotEmpty()) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Examples:", style = MaterialTheme.typography.labelSmall, color = DexTextMuted)
-                            val samples = listOf(
-                                "SF5119513646363" to "SF Express (顺丰)",
-                                "LP005829104829" to "Cainiao (菜鸟)",
-                                "782910482918" to "ZTO (中通)",
-                                "1260707534987" to "AFA Flight (HKG-NBO)"
-                            )
-                            samples.forEach { (demoNum, demoLabel) ->
+                            recentPackages.forEach { pkg ->
                                 SuggestionChip(
                                     onClick = {
-                                        trackingNumber = demoNum
-                                        runTrack(demoNum)
+                                        trackingNumber = pkg.trackingNumber
+                                        runTrack(pkg.trackingNumber)
                                     },
-                                    label = { Text(demoLabel, style = MaterialTheme.typography.labelSmall) },
+                                    label = { Text(pkg.trackingNumber, style = MaterialTheme.typography.labelSmall) },
                                     colors = SuggestionChipDefaults.suggestionChipColors(
-                                        containerColor = DexNavySurfaceVariant,
+                                        containerColor = DexNavyCard,
                                         labelColor = DexTextSecondary
-                                    )
+                                    ),
+                                    border = BorderStroke(1.dp, DexNavyBorder)
                                 )
                             }
                         }
@@ -378,21 +307,21 @@ fun TrackingScreen(
                             Column(modifier = Modifier.padding(16.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column {
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Icon(Icons.Default.FlightTakeoff, contentDescription = null, tint = DexCyan, modifier = Modifier.size(18.dp))
                                             Spacer(Modifier.width(6.dp))
                                             Text(
-                                                text = "🇨🇳 Inbound China Shipment",
+                                                text = "Inbound Shipment",
                                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                                 color = DexCyan
                                             )
                                         }
                                         Text(
-                                            text = "Not yet in Kenya warehouse • En route to China Hub / Nairobi",
+                                            text = "Not yet registered in Kenya warehouse",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = DexTextMuted
                                         )
@@ -403,9 +332,10 @@ fun TrackingScreen(
                                         shape = RoundedCornerShape(8.dp)
                                     ) {
                                         Text(
-                                            text = result.latestStatus ?: "IN TRANSIT",
+                                            text = result.latestStatus ?: "EXTERNAL",
                                             color = DexCyan,
-                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            maxLines = 1,
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                         )
                                     }
@@ -628,20 +558,20 @@ fun TrackingScreen(
                     }
                 }
 
-                // 3. EXTERNAL CARRIER FALLBACK BUTTONS
+                // 3. LIVE CARRIER TRACKING (IN-APP WEBVIEW + EXTERNAL FALLBACK)
                 item {
                     val seventeenTrackUrl: String = result.manual_lookup?.get("17track")
-                        ?: "https://t.17track.net/en#nums=${result.trackingNumber}"
+                        ?: "https://t.17track.net/en#nums=${Uri.encode(result.trackingNumber)}"
                     val parcelsAppUrl: String = result.manual_lookup?.get("parcelsapp")
-                        ?: "https://parcelsapp.com/en/tracking/${result.trackingNumber}"
+                        ?: "https://parcelsapp.com/en/tracking/${Uri.encode(result.trackingNumber)}"
+                    val directUrl: String? = result.directCarrierUrl?.takeIf {
+                        it.isNotBlank() && it != seventeenTrackUrl && it != parcelsAppUrl
+                    }
 
-                    fun openExternalUrl(url: String) {
-                        try {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                            context.startActivity(intent)
-                        } catch (e: Throwable) {
-                            Toast.makeText(context, "Could not open browser: ${e.message}", Toast.LENGTH_SHORT).show()
-                        }
+                    fun openInApp(title: String, url: String) {
+                        webViewProgress = 0
+                        activeWebViewTitle = title
+                        activeWebViewUrl = url
                     }
 
                     Card(
@@ -652,17 +582,17 @@ fun TrackingScreen(
                     ) {
                         Column(modifier = Modifier.padding(14.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.OpenInBrowser, contentDescription = null, tint = DexCyan, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Default.TrackChanges, contentDescription = null, tint = DexCyan, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = "Carrier Tracking Fallbacks",
+                                    text = "Live Carrier Tracking",
                                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                     color = DexCyan
                                 )
                             }
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "Open global telemetry lookups in your external browser or Chrome Custom Tab:",
+                                text = "Open real-time courier scan history right inside the app:",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = DexTextMuted,
                                 fontSize = 11.sp
@@ -673,10 +603,11 @@ fun TrackingScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                // 17TRACK Fallback
                                 Button(
-                                    onClick = { openExternalUrl(seventeenTrackUrl) },
-                                    modifier = Modifier.weight(1f),
+                                    onClick = { openInApp("17TRACK • ${result.trackingNumber}", seventeenTrackUrl) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("open_17track_button"),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = DexOrange,
                                         contentColor = DexNavyBackground
@@ -685,20 +616,42 @@ fun TrackingScreen(
                                 ) {
                                     Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(14.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Open 17TRACK", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    Text("Track 17TRACK", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
 
-                                // ParcelsApp Fallback
                                 OutlinedButton(
-                                    onClick = { openExternalUrl(parcelsAppUrl) },
-                                    modifier = Modifier.weight(1f),
+                                    onClick = { openInApp("ParcelsApp • ${result.trackingNumber}", parcelsAppUrl) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("open_parcelsapp_button"),
                                     colors = ButtonDefaults.outlinedButtonColors(contentColor = DexCyan),
                                     border = BorderStroke(1.dp, DexCyan.copy(alpha = 0.6f)),
                                     shape = RoundedCornerShape(8.dp)
                                 ) {
                                     Icon(Icons.Default.LocalShipping, contentDescription = null, modifier = Modifier.size(14.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Open ParcelsApp", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    Text("ParcelsApp", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+
+                            if (directUrl != null) {
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = { openInApp("${result.chinaCarrierEn ?: "Carrier"} • ${result.trackingNumber}", directUrl) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("open_direct_carrier_button"),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DexTextPrimary),
+                                    border = BorderStroke(1.dp, DexNavyBorder),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "Open ${result.externalCarrier ?: result.chinaCarrierEn ?: "Courier"}",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
                                 }
                             }
                         }
@@ -740,7 +693,7 @@ fun TrackingScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    "No scan events logged yet. Check live carrier telematics via SF Express or 17TRACK above.",
+                                    "No DEX scan events yet. Tap 17TRACK, ParcelsApp, or the carrier button above to view live courier scans inside the app.",
                                     color = DexTextMuted,
                                     textAlign = TextAlign.Center,
                                     fontSize = 13.sp
@@ -835,9 +788,7 @@ fun TrackingScreen(
                             showAddToWatchlistDialog = true
                         },
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = DexOrange),
-                        border = ButtonDefaults.outlinedButtonBorder.copy(
-                            brush = androidx.compose.ui.graphics.SolidColor(DexOrange.copy(alpha = 0.7f))
-                        ),
+                        border = BorderStroke(1.dp, DexOrange.copy(alpha = 0.7f)),
                         shape = RoundedCornerShape(8.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                     ) {
@@ -987,9 +938,7 @@ fun TrackingScreen(
                                     },
                                     modifier = Modifier.weight(1.1f),
                                     colors = ButtonDefaults.outlinedButtonColors(contentColor = DexCyan),
-                                    border = ButtonDefaults.outlinedButtonBorder.copy(
-                                        brush = androidx.compose.ui.graphics.SolidColor(DexCyan.copy(alpha = 0.5f))
-                                    ),
+                                    border = BorderStroke(1.dp, DexCyan.copy(alpha = 0.5f)),
                                     shape = RoundedCornerShape(8.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
                                 ) {
@@ -1005,8 +954,7 @@ fun TrackingScreen(
                                             repository.removeFromInboundWatchlist(item.trackingNumber)
                                             refreshWatchlist()
                                         }
-                                    },
-                                    modifier = Modifier.size(36.dp)
+                                    }
                                 ) {
                                     Icon(Icons.Default.DeleteOutline, contentDescription = "Remove", tint = DexTextMuted)
                                 }
@@ -1135,8 +1083,9 @@ fun TrackingScreen(
         )
     }
 
-    // In-App Carrier Telematics Browser Modal (Never leaves the app)
+    // In-App Carrier Telematics Browser Modal
     if (activeWebViewUrl != null) {
+        val currentUrl = activeWebViewUrl!!
         Dialog(
             onDismissRequest = { activeWebViewUrl = null },
             properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -1146,13 +1095,36 @@ fun TrackingScreen(
                     TopAppBar(
                         title = {
                             Column {
-                                Text(activeWebViewTitle, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = Color.White)
-                                Text("In-App Telematics • ${activeWebViewUrl?.take(40)}...", style = MaterialTheme.typography.labelSmall, color = DexOrangeLight, maxLines = 1)
+                                Text(
+                                    text = activeWebViewTitle,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = Color.White,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = "Live Carrier Tracker",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = DexOrangeLight,
+                                    maxLines = 1
+                                )
                             }
                         },
                         navigationIcon = {
                             IconButton(onClick = { activeWebViewUrl = null }) {
                                 Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+                            }
+                        },
+                        actions = {
+                            IconButton(
+                                onClick = {
+                                    try {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
+                                    } catch (e: Throwable) {
+                                        Toast.makeText(context, "Could not open browser: ${e.message}", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Default.OpenInBrowser, contentDescription = "Open in browser", tint = DexCyan)
                             }
                         },
                         colors = TopAppBarDefaults.topAppBarColors(
@@ -1163,19 +1135,43 @@ fun TrackingScreen(
                 },
                 containerColor = DexNavyBackground
             ) { dialogPadding ->
-                AndroidView(
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            webViewClient = WebViewClient()
-                            loadUrl(activeWebViewUrl!!)
-                        }
-                    },
+                Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(dialogPadding)
-                )
+                ) {
+                    if (webViewProgress in 1..99) {
+                        LinearProgressIndicator(
+                            progress = { webViewProgress / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = DexOrange,
+                            trackColor = DexNavySurfaceVariant
+                        )
+                    }
+                    AndroidView(
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.useWideViewPort = true
+                                settings.loadWithOverviewMode = true
+                                webViewClient = WebViewClient()
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        webViewProgress = newProgress
+                                    }
+                                }
+                                loadUrl(currentUrl)
+                            }
+                        },
+                        update = { view ->
+                            if (view.url != currentUrl) {
+                                view.loadUrl(currentUrl)
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
     }

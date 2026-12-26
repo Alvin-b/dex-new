@@ -35,8 +35,10 @@ import com.example.data.DexRepository
 import com.example.domain.*
 import com.example.ui.components.AppErrorBanner
 import com.example.ui.components.AppErrorState
+import com.example.ui.components.BrandedInvoiceBuilderDialog
 import com.example.ui.theme.*
 import com.example.util.ErrorFormatter
+import com.example.util.InvoiceStore
 import kotlinx.coroutines.launch
 
 /**
@@ -54,6 +56,7 @@ fun PackageDetailsSheet(
     repository: DexRepository,
     onDismiss: () -> Unit,
     onRelease: (() -> Unit)? = null,
+    onLinkPayment: (() -> Unit)? = null,
     onUpdateStatus: (() -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -76,6 +79,7 @@ fun PackageDetailsSheet(
             repository = repository,
             onClose = onDismiss,
             onRelease = onRelease,
+            onLinkPayment = onLinkPayment,
             onUpdateStatus = onUpdateStatus
         )
     }
@@ -93,6 +97,7 @@ fun PackageDetailsScreen(
     repository: DexRepository,
     onClose: () -> Unit = {},
     onRelease: (() -> Unit)? = null,
+    onLinkPayment: (() -> Unit)? = null,
     onUpdateStatus: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -108,6 +113,7 @@ fun PackageDetailsScreen(
     var selectedEvidenceId by remember { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var isDeleting by remember { mutableStateOf(false) }
+    var showInvoiceBuilder by remember { mutableStateOf(false) }
 
     fun loadDetails() {
         scope.launch {
@@ -338,14 +344,63 @@ fun PackageDetailsScreen(
                             session = session,
                             onViewEvidence = { notifId ->
                                 selectedEvidenceId = notifId
-                            }
+                            },
+                            onLinkPayment = if (data.status != PackageStatusHelper.STATUS_PAID && onLinkPayment != null) {
+                                {
+                                    onClose()
+                                    onLinkPayment()
+                                }
+                            } else null
                         )
 
                         Spacer(Modifier.height(8.dp))
 
-                        // Operational Footer Action (Release & Update Status)
+                        // Generate Branded Invoice button (available for any package)
+                        OutlinedButton(
+                            onClick = { showInvoiceBuilder = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("details_generate_invoice_button"),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = DexCyan),
+                            border = BorderStroke(1.dp, DexCyan.copy(alpha = 0.65f)),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Generate Branded Invoice",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+
+                        // Operational Footer Action (Link Payment, Release & Update Status)
+                        val isPaid = data.status == PackageStatusHelper.STATUS_PAID
+                        if (!isPaid && onLinkPayment != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    onClose()
+                                    onLinkPayment()
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("details_link_payment_button"),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = DexOrange),
+                                border = BorderStroke(1.dp, DexOrange.copy(alpha = 0.7f)),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(vertical = 12.dp)
+                            ) {
+                                Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Link to Payment Notification",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                        }
                         if (session.role != UserRole.FINANCE_MANAGER) {
-                            val isPaid = data.status == PackageStatusHelper.STATUS_PAID
                             if (!isPaid && onRelease != null) {
                                 Button(
                                     onClick = {
@@ -408,6 +463,43 @@ fun PackageDetailsScreen(
             notificationId = notifId,
             repository = repository,
             onDismiss = { selectedEvidenceId = null }
+        )
+    }
+
+    if (showInvoiceBuilder) {
+        val draftPackage = remember(details, initialPackage, initialGroup) {
+            val d = details
+            initialPackage?.copy(
+                cost = d?.totalPriceKes ?: d?.billingAmount ?: initialPackage.cost,
+                status = d?.status ?: initialPackage.status,
+                payment_ref = d?.paymentReference ?: initialPackage.payment_ref,
+                payment_method = d?.paymentMethod ?: initialPackage.payment_method,
+                consignee = d?.consignee ?: initialPackage.consignee,
+                phone = d?.phone ?: initialPackage.phone
+            ) ?: initialGroup?.leadPackage ?: CargoPackage(
+                id = d?.id ?: packageId,
+                tracking_number = d?.trackingNumber ?: packageId,
+                consignee = d?.consignee.orEmpty(),
+                phone = d?.phone,
+                origin = d?.origin,
+                dest = d?.destination,
+                descriptionField = d?.description,
+                mode = d?.freightType ?: "Air Freight",
+                pcs = d?.pcs ?: 1,
+                weight = d?.weight ?: 0.0,
+                volume_cbm = d?.volumeCbm ?: 0.0,
+                cost = d?.totalPriceKes ?: d?.billingAmount ?: 0.0,
+                status = d?.status ?: "unpaid",
+                payment_ref = d?.paymentReference,
+                payment_method = d?.paymentMethod
+            )
+        }
+        val draft = remember(draftPackage) {
+            InvoiceStore.createDraftFromPackage(context, draftPackage)
+        }
+        BrandedInvoiceBuilderDialog(
+            initialInvoice = draft,
+            onDismiss = { showInvoiceBuilder = false }
         )
     }
 }
@@ -945,7 +1037,8 @@ private fun ChildManifestLineCard(index: Int, line: ManifestCargoLine) {
 private fun PaymentInformationSection(
     details: PackageDetails,
     session: UserSession,
-    onViewEvidence: (String) -> Unit
+    onViewEvidence: (String) -> Unit,
+    onLinkPayment: (() -> Unit)? = null
 ) {
     Card(
         modifier = Modifier
@@ -1055,6 +1148,19 @@ private fun PaymentInformationSection(
                     style = MaterialTheme.typography.bodySmall,
                     color = DexTextMuted
                 )
+                if (onLinkPayment != null) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onLinkPayment,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = DexOrange),
+                        border = BorderStroke(1.dp, DexOrange.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Link Payment Notification", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
+                    }
+                }
             }
         }
     }
@@ -1155,6 +1261,7 @@ private fun PaymentEvidenceViewDialog(
                 } else {
                     val data = evidenceData
                     val imageUrl = data?.resolvedUrl
+                    val hasText = !data?.resolvedTextContent.isNullOrBlank()
 
                     if (!imageUrl.isNullOrBlank()) {
                         Box(
@@ -1170,7 +1277,7 @@ private fun PaymentEvidenceViewDialog(
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
-                    } else {
+                    } else if (!hasText) {
                         Surface(
                             color = DexNavyBackground,
                             shape = RoundedCornerShape(8.dp),
@@ -1185,7 +1292,7 @@ private fun PaymentEvidenceViewDialog(
                                 Icon(Icons.Default.ImageNotSupported, contentDescription = null, tint = DexTextMuted, modifier = Modifier.size(32.dp))
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    text = "No image attached to this payment notification.",
+                                    text = "No evidence attached to this payment notification.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = DexTextMuted
                                 )
@@ -1193,23 +1300,36 @@ private fun PaymentEvidenceViewDialog(
                         }
                     }
 
-                    if (!data?.resolvedTextContent.isNullOrBlank()) {
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            text = "Text Content / Notes:",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = DexTextMuted
-                        )
+                    if (hasText) {
+                        if (!imageUrl.isNullOrBlank()) Spacer(Modifier.height(10.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Sms,
+                                contentDescription = null,
+                                tint = DexOrange,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Text / SMS Evidence",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = DexOrangeLight
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
                         Surface(
                             color = DexNavyBackground,
-                            shape = RoundedCornerShape(6.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, DexNavyBorder),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
                                 text = data?.resolvedTextContent.orEmpty(),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = DexTextPrimary,
-                                modifier = Modifier.padding(8.dp)
+                                modifier = Modifier.padding(12.dp)
                             )
                         }
                     }
