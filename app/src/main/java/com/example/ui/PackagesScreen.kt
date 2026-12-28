@@ -47,6 +47,7 @@ import com.example.domain.PaymentAllocation
 import com.example.domain.PaymentNotification
 import com.example.domain.UserRole
 import com.example.domain.UserSession
+import com.example.domain.belongsTo
 import com.example.ui.components.DexSearchBar
 import com.example.ui.components.LinkPackageToPaymentDialog
 import com.example.ui.components.PickUnlinkedPaymentDialog
@@ -67,8 +68,19 @@ data class PackageDisplayGroup(
     val totalCbm: Double,
     val totalCost: Double,
     val isPaid: Boolean,
-    val packagesInGroup: List<CargoPackage>
-)
+    val packagesInGroup: List<CargoPackage>,
+    /** Normalized payment state (unpaid/part_paid/paid/invoice). */
+    val paymentStatus: String = PackageStatusHelper.PAY_UNPAID,
+    val isReleased: Boolean = false
+) {
+    /** Fully paid but not yet handed over: physical Release is available. */
+    val canRelease: Boolean
+        get() = paymentStatus == PackageStatusHelper.PAY_PAID && !isReleased
+
+    val displayLabel: String
+        get() = if (isReleased) PackageStatusHelper.STATUS_RELEASED
+        else PackageStatusHelper.paymentLabel(paymentStatus)
+}
 
 fun PackageDisplayGroup.toPackageDetails(): PackageDetails {
     val base = leadPackage.toPackageDetails(childLines)
@@ -77,7 +89,9 @@ fun PackageDisplayGroup.toPackageDetails(): PackageDetails {
         weight = if (isSeaGroup) totalWeight else base.weight,
         volumeCbm = if (isSeaGroup) totalCbm else base.volumeCbm,
         totalPriceKes = if (isSeaGroup) totalCost else base.totalPriceKes,
-        status = if (isPaid) PackageStatusHelper.STATUS_PAID else PackageStatusHelper.STATUS_UNPAID,
+        status = displayLabel,
+        paymentStatus = paymentStatus,
+        isReleased = isReleased,
         billingTotalCbm = if (isSeaGroup && totalCbm > 0) totalCbm else base.billingTotalCbm,
         manifestLines = childLines
     )
@@ -88,13 +102,15 @@ fun PackageDisplayGroup.toPackageDetails(): PackageDetails {
 fun PackagesScreen(
     session: UserSession,
     repository: DexRepository,
-    onTrackPackage: (String) -> Unit = {}
+    onTrackPackage: (String) -> Unit = {},
+    initialCategory: String = "all",
+    permissionGrant: com.example.domain.PermissionGrant? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var packages by remember { mutableStateOf<List<CargoPackage>>(emptyList()) }
     var searchQuery by remember { mutableStateOf("") }
-    var selectedCategory by remember { mutableStateOf("all") }
+    var selectedCategory by remember(initialCategory) { mutableStateOf(initialCategory) }
     var isLoading by remember { mutableStateOf(false) }
 
     // Dialog states
@@ -114,6 +130,17 @@ fun PackagesScreen(
     val isOfflineMode by repository.isOfflineMode.collectAsState()
     val realtimePackages by repository.packagesFlow.collectAsStateWithLifecycle()
     val realtimeNotifications by repository.paymentNotificationsFlow.collectAsStateWithLifecycle()
+
+    // Desktop action gating: admins always allowed; with no grant yet, keep
+    // the previous role-based behaviour until permissions resolve.
+    val grant = permissionGrant
+    fun canDo(actionId: String): Boolean =
+        session.role == UserRole.ADMIN || grant == null || grant.canDo(actionId)
+    val canLinkPayment = canDo("link_payment")
+    val canReleaseAction = canDo("release")
+    val canRemindAction = canDo("reminder")
+    val canDeletePackage = session.role == UserRole.ADMIN || grant == null ||
+        session.role == UserRole.LOGISTICS_MANAGER
 
     LaunchedEffect(realtimePackages) {
         packages = realtimePackages
@@ -139,14 +166,12 @@ fun PackagesScreen(
         realtimeNotifications.filter { !it.status.equals("LINKED", ignoreCase = true) }
     }
 
-    // Role-specific scoping: If SALES_REP, prioritize or filter to their assigned packages
+    // Role-specific scoping: sales reps only ever see their own packages
+    // (commission owner first, legacy owner fields second). No fallback to
+    // the full list — that leaked other reps' cargo on desktop parity.
     val roleScopedPackages = remember(packages, session) {
         if (session.role == UserRole.SALES_REP) {
-            val myPkgs = packages.filter {
-                it.sales_rep?.contains(session.name, ignoreCase = true) == true ||
-                it.sales_rep?.contains(session.email, ignoreCase = true) == true
-            }
-            if (myPkgs.isNotEmpty()) myPkgs else packages
+            packages.filter { it.belongsTo(session.employeeId, session.name, session.email) }
         } else {
             packages
         }
@@ -164,8 +189,12 @@ fun PackagesScreen(
                 "general_air" -> !isSea && (cat.contains("general") || mode.contains("air")) && !cat.contains("special")
                 "special_air" -> !isSea && cat.contains("special")
                 "sea" -> isSea
-                "unpaid" -> !pkg.isPaid
-                "paid" -> pkg.isPaid
+                "unpaid" -> pkg.paymentStatus == PackageStatusHelper.PAY_UNPAID && !pkg.isReleased
+                "part_paid" -> pkg.paymentStatus == PackageStatusHelper.PAY_PART_PAID && !pkg.isReleased
+                "invoice" -> pkg.paymentStatus == PackageStatusHelper.PAY_INVOICE && !pkg.isReleased
+                "paid" -> pkg.paymentStatus == PackageStatusHelper.PAY_PAID && !pkg.isReleased
+                "ready_release" -> pkg.canBeCollected
+                "released" -> pkg.isReleased
                 else -> true
             }
 
@@ -205,7 +234,9 @@ fun PackagesScreen(
                 totalCbm = pkg.cbm,
                 totalCost = pkg.cost ?: 0.0,
                 isPaid = pkg.isPaid,
-                packagesInGroup = listOf(pkg)
+                packagesInGroup = listOf(pkg),
+                paymentStatus = pkg.paymentStatus,
+                isReleased = pkg.isReleased
             )
         }
 
@@ -245,6 +276,16 @@ fun PackagesScreen(
             val totalCbm = groupPkgs.sumOf { it.cbm }
             val totalCost = groupPkgs.sumOf { it.cost ?: 0.0 }
             val isAllPaid = groupPkgs.all { it.isPaid }
+            val groupPaymentStatus = when {
+                groupPkgs.all { it.paymentStatus == PackageStatusHelper.PAY_PAID || it.isReleased } ->
+                    PackageStatusHelper.PAY_PAID
+                groupPkgs.any { it.paymentStatus == PackageStatusHelper.PAY_PAID || it.paymentStatus == PackageStatusHelper.PAY_PART_PAID } ->
+                    PackageStatusHelper.PAY_PART_PAID
+                groupPkgs.all { it.paymentStatus == PackageStatusHelper.PAY_INVOICE } ->
+                    PackageStatusHelper.PAY_INVOICE
+                else -> PackageStatusHelper.PAY_UNPAID
+            }
+            val groupReleased = groupPkgs.all { it.isReleased }
 
             PackageDisplayGroup(
                 groupKey = "sea_$key",
@@ -256,7 +297,9 @@ fun PackagesScreen(
                 totalCbm = totalCbm,
                 totalCost = totalCost,
                 isPaid = isAllPaid,
-                packagesInGroup = groupPkgs
+                packagesInGroup = groupPkgs,
+                paymentStatus = groupPaymentStatus,
+                isReleased = groupReleased
             )
         }
 
@@ -304,24 +347,26 @@ fun PackagesScreen(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        FilledTonalButton(
-                            onClick = { showPickPaymentDialog = true },
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = if (unlinkedNotifications.isNotEmpty()) DexOrangePill else DexNavySurface,
-                                contentColor = if (unlinkedNotifications.isNotEmpty()) DexOrangeLight else DexTextSecondary
-                            ),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .heightIn(min = 36.dp)
-                                .testTag("packages_link_payment_banner_button")
-                        ) {
-                            Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text(
-                                text = if (unlinkedNotifications.isNotEmpty()) "Link (${unlinkedNotifications.size})" else "Link",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
-                            )
+                        if (canLinkPayment) {
+                            FilledTonalButton(
+                                onClick = { showPickPaymentDialog = true },
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = if (unlinkedNotifications.isNotEmpty()) DexOrangePill else DexNavySurface,
+                                    contentColor = if (unlinkedNotifications.isNotEmpty()) DexOrangeLight else DexTextSecondary
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 36.dp)
+                                    .testTag("packages_link_payment_banner_button")
+                            ) {
+                                Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = if (unlinkedNotifications.isNotEmpty()) "Link (${unlinkedNotifications.size})" else "Link",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                                )
+                            }
                         }
 
                         IconButton(
@@ -359,7 +404,11 @@ fun PackagesScreen(
                 val filterOptions = listOf(
                     "all" to "All (${roleScopedPackages.size})",
                     "unpaid" to "Unpaid ($unpaidCount)",
+                    "part_paid" to "Part paid",
+                    "invoice" to "Invoice",
                     "paid" to "Paid ($paidCount)",
+                    "ready_release" to "Ready to release",
+                    "released" to "Released",
                     "air" to "Air",
                     "sea" to "Sea"
                 )
@@ -464,12 +513,12 @@ fun PackagesScreen(
                         PackageGroupItem(
                             group = group,
                             onDetails = { detailsDialogGroup = group },
-                            onCopyReminder = { reminderDialogPackage = group.leadPackage },
-                            onLinkPayment = { linkPackageGroup = group },
+                            onCopyReminder = if (canRemindAction) { { reminderDialogPackage = group.leadPackage } } else { {} },
+                            onLinkPayment = if (canLinkPayment) { { linkPackageGroup = group } } else { {} },
                             onRelease = { releaseDialogGroup = group },
-                            onPayMpesa = { mpesaDialogPackage = group.leadPackage },
+                            onPayMpesa = if (canLinkPayment) { { mpesaDialogPackage = group.leadPackage } } else null,
                             onUpdate = { updateStatusDialogGroup = group },
-                            onDelete = { packageToDelete = group.leadPackage }
+                            onDelete = if (canDeletePackage) { { packageToDelete = group.leadPackage } } else null
                         )
                     }
                 }
@@ -488,12 +537,12 @@ fun PackagesScreen(
                         PackageGroupItem(
                             group = group,
                             onDetails = { detailsDialogGroup = group },
-                            onCopyReminder = { reminderDialogPackage = group.leadPackage },
-                            onLinkPayment = { linkPackageGroup = group },
+                            onCopyReminder = if (canRemindAction) { { reminderDialogPackage = group.leadPackage } } else { {} },
+                            onLinkPayment = if (canLinkPayment && !group.isPaid) { { linkPackageGroup = group } } else { {} },
                             onRelease = { releaseDialogGroup = group },
                             onPayMpesa = null,
                             onUpdate = { updateStatusDialogGroup = group },
-                            onDelete = { packageToDelete = group.leadPackage }
+                            onDelete = if (canDeletePackage) { { packageToDelete = group.leadPackage } } else null
                         )
                     }
                 }
@@ -511,12 +560,12 @@ fun PackagesScreen(
                     PackageGroupItem(
                         group = group,
                         onDetails = { detailsDialogGroup = group },
-                        onCopyReminder = { reminderDialogPackage = group.leadPackage },
-                        onLinkPayment = { linkPackageGroup = group },
+                        onCopyReminder = if (canRemindAction) { { reminderDialogPackage = group.leadPackage } } else { {} },
+                        onLinkPayment = if (canLinkPayment && !group.isPaid) { { linkPackageGroup = group } } else { {} },
                         onRelease = { releaseDialogGroup = group },
-                        onPayMpesa = if (!group.isPaid) { { mpesaDialogPackage = group.leadPackage } } else null,
+                        onPayMpesa = if (canLinkPayment && !group.isPaid) { { mpesaDialogPackage = group.leadPackage } } else null,
                         onUpdate = { updateStatusDialogGroup = group },
-                        onDelete = { packageToDelete = group.leadPackage }
+                        onDelete = if (canDeletePackage) { { packageToDelete = group.leadPackage } } else null
                     )
                 }
             }
@@ -579,9 +628,8 @@ fun PackagesScreen(
                         packages = packages.map {
                             if (it.id in groupIds) {
                                 it.copy(
-                                    status = "cleared",
+                                    payment_status = "paid",
                                     paid_at = now,
-                                    cleared_at = now,
                                     payment_ref = notif.mpesa_receipt ?: notif.notification_number ?: notif.id,
                                     payment_method = "PAYMENT_EVIDENCE"
                                 )
@@ -613,6 +661,39 @@ fun PackagesScreen(
             onConfirmRelease = { clientName, paymentMethod, paymentRef, note, selectedNotificationId, amountToPay ->
                 scope.launch {
                     isReleasingPackage = true
+                    // Already fully paid: this is the physical handover only.
+                    // Payment state is not touched (desktop releaseCargo).
+                    if (group.canRelease) {
+                        var releaseOk = true
+                        for (pkg in group.packagesInGroup) {
+                            val r = repository.releaseCargo(pkg.id)
+                            if (r.isFailure) releaseOk = false
+                        }
+                        isReleasingPackage = false
+                        if (releaseOk) {
+                            val now = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
+                            val groupIds = group.packagesInGroup.map { it.id }.toSet()
+                            packages = packages.map {
+                                if (it.id in groupIds) {
+                                    it.copy(
+                                        collected_at = now,
+                                        status = "collected",
+                                        consignee = if (it.id == group.leadPackage.id && clientName.isNotBlank()) clientName else it.consignee
+                                    )
+                                } else it
+                            }
+                            Toast.makeText(
+                                context,
+                                "Cargo released: ${group.leadPackage.trackingNumber} handed over to ${clientName.ifBlank { group.leadPackage.consignee }}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            loadData()
+                            releaseDialogGroup = null
+                        } else {
+                            Toast.makeText(context, "Release failed. Please retry.", Toast.LENGTH_LONG).show()
+                        }
+                        return@launch
+                    }
                     val result = if (!selectedNotificationId.isNullOrBlank()) {
                         val linkRes = repository.linkPayment(
                             notificationId = selectedNotificationId,
@@ -647,10 +728,8 @@ fun PackagesScreen(
                         packages = packages.map {
                             if (it.id in groupIds) {
                                 it.copy(
-                                    status = "paid",
+                                    payment_status = "paid",
                                     paid_at = now,
-                                    cleared_at = now,
-                                    collected_at = now,
                                     consignee = if (it.id == group.leadPackage.id && clientName.isNotBlank()) clientName else it.consignee,
                                     cost = if (it.id == group.leadPackage.id) amountToPay else it.cost,
                                     payment_ref = paymentRef,
@@ -661,7 +740,7 @@ fun PackagesScreen(
 
                         Toast.makeText(
                             context,
-                            "Cargo Released: ${group.leadPackage.trackingNumber} marked Paid (KES ${"%,.0f".format(amountToPay)})",
+                            "Marked paid: ${group.leadPackage.trackingNumber} (KES ${"%,.0f".format(amountToPay)}). Use Release when the cargo is handed over.",
                             Toast.LENGTH_LONG
                         ).show()
                         loadData()
@@ -681,6 +760,12 @@ fun PackagesScreen(
         UpdateCargoStatusDialog(
             group = group,
             onDismiss = { updateStatusDialogGroup = null },
+            onReleaseCargo = if (canReleaseAction) {
+                {
+                    updateStatusDialogGroup = null
+                    releaseDialogGroup = group
+                }
+            } else null,
             onConfirmUpdate = { newStatus, paymentRef, paymentMethod ->
                 scope.launch {
                     var anyFailure = false
@@ -714,13 +799,13 @@ fun PackagesScreen(
             session = session,
             repository = repository,
             onDismiss = { detailsDialogGroup = null },
-            onRelease = if (!group.isPaid) {
+            onRelease = if (!group.isReleased && canReleaseAction) {
                 {
                     releaseDialogGroup = group
                     detailsDialogGroup = null
                 }
             } else null,
-            onLinkPayment = if (!group.isPaid) {
+            onLinkPayment = if (!group.isPaid && canLinkPayment) {
                 {
                     linkPackageGroup = group
                     detailsDialogGroup = null
@@ -862,7 +947,7 @@ private fun PackageGroupItem(
     onRelease: () -> Unit,
     onPayMpesa: (() -> Unit)?,
     onUpdate: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: (() -> Unit)?
 ) {
     if (group.isSeaGroup) {
         SeaCargoGroupCard(
@@ -890,8 +975,14 @@ private fun PackageGroupItem(
 }
 
 @Composable
-private fun PackageStatusLabel(isPaid: Boolean) {
-    val color = if (isPaid) DexSuccess else DexWarning
+private fun PackageStatusLabel(label: String) {
+    val color = when (label) {
+        PackageStatusHelper.STATUS_PAID -> DexSuccess
+        PackageStatusHelper.STATUS_PART_PAID -> DexGold
+        PackageStatusHelper.STATUS_INVOICE -> DexPurple
+        PackageStatusHelper.STATUS_RELEASED -> DexCyan
+        else -> DexWarning
+    }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(
             modifier = Modifier
@@ -900,7 +991,7 @@ private fun PackageStatusLabel(isPaid: Boolean) {
         )
         Spacer(Modifier.width(5.dp))
         Text(
-            text = if (isPaid) "Paid" else "Unpaid",
+            text = label,
             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
             color = color
         )
@@ -924,6 +1015,7 @@ fun AirPackageCard(
 ) {
     val context = LocalContext.current
     val isPaid = pkg.isPaid
+    val showActions = !pkg.isReleased
     var menuExpanded by remember { mutableStateOf(false) }
 
     Surface(
@@ -936,7 +1028,7 @@ fun AirPackageCard(
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, DexNavyBorder.copy(alpha = if (isPaid) 0.55f else 0.9f))
     ) {
-        Column(modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 14.dp, bottom = if (isPaid) 14.dp else 4.dp)) {
+        Column(modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 14.dp, bottom = if (showActions) 4.dp else 14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -986,7 +1078,7 @@ fun AirPackageCard(
                         maxLines = 1
                     )
                     Spacer(Modifier.height(2.dp))
-                    PackageStatusLabel(isPaid = isPaid)
+                    PackageStatusLabel(label = pkg.displayStatus)
                 }
 
                 if (isPaid) {
@@ -1007,7 +1099,7 @@ fun AirPackageCard(
                 }
             }
 
-            if (!isPaid) {
+            if (showActions) {
                 Spacer(Modifier.height(10.dp))
                 HorizontalDivider(
                     color = DexNavyBorder.copy(alpha = 0.5f),
@@ -1024,22 +1116,35 @@ fun AirPackageCard(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        TextButton(
-                            onClick = onLinkPayment,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier.testTag("link_payment_button_${pkg.id}")
-                        ) {
-                            Icon(Icons.Default.Link, contentDescription = null, tint = DexOrange, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("Link Payment", color = DexOrange, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
-                        }
+                        if (!pkg.isPaid) {
+                            TextButton(
+                                onClick = onLinkPayment,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("link_payment_button_${pkg.id}")
+                            ) {
+                                Icon(Icons.Default.Link, contentDescription = null, tint = DexOrange, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Link Payment", color = DexOrange, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                            }
 
-                        TextButton(
-                            onClick = onRelease,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier.testTag("release_button_${pkg.id}")
-                        ) {
-                            Text("Release", color = DexSuccess, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium)
+                            TextButton(
+                                onClick = onRelease,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("release_button_${pkg.id}")
+                            ) {
+                                Text("Mark Paid", color = DexSuccess, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium)
+                            }
+                        } else if (pkg.canBeCollected) {
+                            // Paid but not handed over yet: physical release.
+                            TextButton(
+                                onClick = onRelease,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("release_button_${pkg.id}")
+                            ) {
+                                Icon(Icons.Default.AssignmentTurnedIn, contentDescription = null, tint = DexSuccess, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Release", color = DexSuccess, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                            }
                         }
                     }
 
@@ -1048,7 +1153,7 @@ fun AirPackageCard(
                         onExpandChange = { menuExpanded = it },
                         phone = pkg.phone,
                         onDetails = onDetails,
-                        onPayMpesa = onPayMpesa,
+                        onPayMpesa = if (!pkg.isPaid) onPayMpesa else null,
                         onCopyReminder = onCopyReminder,
                         onUpdate = onUpdate,
                         onDelete = onDelete,
@@ -1140,7 +1245,7 @@ fun SeaCargoGroupCard(
                         maxLines = 1
                     )
                     Spacer(Modifier.height(2.dp))
-                    PackageStatusLabel(isPaid = group.isPaid)
+                    PackageStatusLabel(label = group.displayLabel)
                 }
 
                 if (group.isPaid) {
@@ -1205,7 +1310,7 @@ fun SeaCargoGroupCard(
                 }
             }
 
-            if (!group.isPaid) {
+            if (!group.isReleased) {
                 Spacer(Modifier.height(10.dp))
                 HorizontalDivider(
                     color = DexNavyBorder.copy(alpha = 0.5f),
@@ -1219,22 +1324,34 @@ fun SeaCargoGroupCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(
-                            onClick = onLinkPayment,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            modifier = Modifier.testTag("link_payment_button_${group.groupKey}")
-                        ) {
-                            Icon(Icons.Default.Link, contentDescription = null, tint = DexOrange, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("Link Payment", color = DexOrange, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
-                        }
+                        if (!group.isPaid) {
+                            TextButton(
+                                onClick = onLinkPayment,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("link_payment_button_${group.groupKey}")
+                            ) {
+                                Icon(Icons.Default.Link, contentDescription = null, tint = DexOrange, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Link Payment", color = DexOrange, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                            }
 
-                        TextButton(
-                            onClick = onRelease,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                            modifier = Modifier.testTag("release_button_${group.groupKey}")
-                        ) {
-                            Text("Release", color = DexSuccess, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium)
+                            TextButton(
+                                onClick = onRelease,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("release_button_${group.groupKey}")
+                            ) {
+                                Text("Mark Paid", color = DexSuccess, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium)
+                            }
+                        } else if (group.canRelease) {
+                            TextButton(
+                                onClick = onRelease,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("release_button_${group.groupKey}")
+                            ) {
+                                Icon(Icons.Default.AssignmentTurnedIn, contentDescription = null, tint = DexSuccess, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Release", color = DexSuccess, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                            }
                         }
 
                         TextButton(
@@ -1255,7 +1372,7 @@ fun SeaCargoGroupCard(
                         onExpandChange = { menuExpanded = it },
                         phone = lead.phone,
                         onDetails = onDetails,
-                        onPayMpesa = onPayMpesa,
+                        onPayMpesa = if (!group.isPaid) onPayMpesa else null,
                         onCopyReminder = onCopyReminder,
                         onUpdate = onUpdate,
                         onDelete = onDelete,
@@ -1409,45 +1526,33 @@ private fun MetricPill(
 }
 
 /**
- * Unified Status Badge strictly displaying either "PAID" (green) or "UNPAID" (warning).
+ * Unified status badge for the desktop payment states: Paid, Part paid,
+ * Invoice, Released, otherwise Unpaid.
  */
 @Composable
-fun UnifiedStatusBadge(isPaid: Boolean) {
-    if (isPaid) {
-        Surface(
-            color = DexSuccess.copy(alpha = 0.18f),
-            shape = RoundedCornerShape(6.dp)
+fun UnifiedStatusBadge(label: String) {
+    val (color, icon) = when (label) {
+        PackageStatusHelper.STATUS_PAID -> DexSuccess to Icons.Default.CheckCircle
+        PackageStatusHelper.STATUS_PART_PAID -> DexGold to Icons.Default.Pending
+        PackageStatusHelper.STATUS_INVOICE -> DexPurple to Icons.Default.Description
+        PackageStatusHelper.STATUS_RELEASED -> DexCyan to Icons.Default.AssignmentTurnedIn
+        else -> DexWarning to Icons.Default.Pending
+    }
+    Surface(
+        color = color.copy(alpha = 0.18f),
+        shape = RoundedCornerShape(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = DexSuccess, modifier = Modifier.size(12.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = "PAID",
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                    color = DexSuccess
-                )
-            }
-        }
-    } else {
-        Surface(
-            color = DexWarning.copy(alpha = 0.18f),
-            shape = RoundedCornerShape(6.dp)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(Icons.Default.Pending, contentDescription = null, tint = DexWarning, modifier = Modifier.size(12.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = "UNPAID",
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                    color = DexWarning
-                )
-            }
+            Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(12.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = label.uppercase(),
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = color
+            )
         }
     }
 }
@@ -1497,6 +1602,7 @@ fun ReleaseCargoDialog(
     var unlinkedNotifications by remember { mutableStateOf<List<PaymentNotification>>(emptyList()) }
     var selectedNotificationId by remember { mutableStateOf<String?>(null) }
     var showEvidenceSelector by remember { mutableStateOf(false) }
+    val handoverOnly = group.canRelease
 
     LaunchedEffect(Unit) {
         try {
@@ -1512,7 +1618,11 @@ fun ReleaseCargoDialog(
         title = {
             Column {
                 Text(
-                    text = if (group.isSeaGroup) "Release Sea Consignment" else "Release Cargo Package",
+                    text = when {
+                        handoverOnly -> "Release Cargo (Handover)"
+                        group.isSeaGroup -> "Mark Paid — Sea Consignment"
+                        else -> "Mark Paid — Cargo Package"
+                    },
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = DexOrange
                 )
@@ -1556,7 +1666,7 @@ fun ReleaseCargoDialog(
                                     color = if (isAmountChanged) DexTextMuted else DexSuccess
                                 )
                             }
-                            UnifiedStatusBadge(isPaid = group.isPaid)
+                            UnifiedStatusBadge(label = group.displayLabel)
                         }
 
                         Divider(color = DexNavyBorder.copy(alpha = 0.5f))
@@ -1581,7 +1691,16 @@ fun ReleaseCargoDialog(
                     }
                 }
 
+                if (handoverOnly) {
+                    Text(
+                        text = "This cargo is already fully paid. Releasing only records the physical handover to the client — payment details are not changed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = DexTextSecondary
+                    )
+                }
+
                 // Editable Total Amount to be Paid
+                if (!handoverOnly) {
                 Surface(
                     color = DexNavyInput,
                     shape = RoundedCornerShape(10.dp),
@@ -1650,6 +1769,7 @@ fun ReleaseCargoDialog(
                         )
                     }
                 }
+                }
 
                 // Client / Collector Name
                 OutlinedTextField(
@@ -1667,6 +1787,7 @@ fun ReleaseCargoDialog(
                 )
 
                 // Payment Method Selector: Cash, M-Pesa, Bank transfer, Other
+                if (!handoverOnly) {
                 Text("Payment Method", style = MaterialTheme.typography.labelSmall, color = DexTextMuted)
                 Row(
                     modifier = Modifier
@@ -1825,6 +1946,7 @@ fun ReleaseCargoDialog(
                         }
                     }
                 }
+                }
             }
         },
         confirmButton = {
@@ -1847,7 +1969,7 @@ fun ReleaseCargoDialog(
                 } else {
                     Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Confirm & Release (KES ${"%,.0f".format(finalAmount)})")
+                    Text(if (handoverOnly) "Confirm Handover" else "Mark Paid (KES ${"%,.0f".format(finalAmount)})")
                 }
             }
         },
@@ -1870,10 +1992,11 @@ fun ReleaseCargoDialog(
 fun UpdateCargoStatusDialog(
     group: PackageDisplayGroup,
     onDismiss: () -> Unit,
-    onConfirmUpdate: (newStatus: String, paymentRef: String?, paymentMethod: String?) -> Unit
+    onConfirmUpdate: (newStatus: String, paymentRef: String?, paymentMethod: String?) -> Unit,
+    onReleaseCargo: (() -> Unit)? = null
 ) {
     val lead = group.leadPackage
-    var selectedStatus by remember { mutableStateOf(if (group.isPaid) PackageStatusHelper.STATUS_PAID else PackageStatusHelper.STATUS_UNPAID) }
+    var selectedStatus by remember { mutableStateOf(group.displayLabel) }
     var paymentRef by remember { mutableStateOf(lead.payment_ref ?: "") }
     var paymentMethod by remember { mutableStateOf(lead.payment_method ?: "M-Pesa") }
 
@@ -1895,19 +2018,45 @@ fun UpdateCargoStatusDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(PackageStatusHelper.STATUS_UNPAID, PackageStatusHelper.STATUS_PAID).forEach { st ->
+                    listOf(
+                        PackageStatusHelper.STATUS_UNPAID,
+                        PackageStatusHelper.STATUS_PART_PAID,
+                        PackageStatusHelper.STATUS_PAID,
+                        PackageStatusHelper.STATUS_INVOICE
+                    ).forEach { st ->
                         FilterChip(
                             selected = selectedStatus == st,
                             onClick = { selectedStatus = st },
                             label = { Text(st, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)) },
                             colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = if (st == PackageStatusHelper.STATUS_PAID) DexSuccess else DexWarning,
+                                selectedContainerColor = when (st) {
+                                    PackageStatusHelper.STATUS_PAID -> DexSuccess
+                                    PackageStatusHelper.STATUS_PART_PAID -> DexGold
+                                    PackageStatusHelper.STATUS_INVOICE -> DexPurple
+                                    else -> DexWarning
+                                },
                                 selectedLabelColor = Color.White,
                                 containerColor = DexNavyCard,
                                 labelColor = DexTextSecondary
                             ),
                             modifier = Modifier.weight(1f)
                         )
+                    }
+                }
+                Text(
+                    text = "Payment status only. Physical release is a separate action, available once the cargo is fully paid.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = DexTextMuted
+                )
+                if (group.canRelease && onReleaseCargo != null) {
+                    OutlinedButton(
+                        onClick = onReleaseCargo,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = DexSuccess)
+                    ) {
+                        Icon(Icons.Default.AssignmentTurnedIn, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Release cargo (handover)", fontWeight = FontWeight.Bold)
                     }
                 }
 
@@ -2063,6 +2212,5 @@ fun PackageCard(
 
 @Composable
 fun StatusBadge(status: String) {
-    val isPaid = PackageStatusHelper.toDisplayStatus(status) == PackageStatusHelper.STATUS_PAID
-    UnifiedStatusBadge(isPaid = isPaid)
+    UnifiedStatusBadge(label = PackageStatusHelper.toDisplayStatus(status))
 }

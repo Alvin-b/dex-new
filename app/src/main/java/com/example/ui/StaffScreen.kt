@@ -2,6 +2,8 @@ package com.example.ui
 
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -47,6 +49,7 @@ fun StaffScreen(
     var showCreateDialog by remember { mutableStateOf(false) }
     var employeeToDelete by remember { mutableStateOf<Employee?>(null) }
     var employeeToToggle by remember { mutableStateOf<Pair<Employee, Boolean>?>(null) }
+    var employeeForPermissions by remember { mutableStateOf<Employee?>(null) }
 
     var fullNameInput by remember { mutableStateOf("") }
     var emailInput by remember { mutableStateOf("") }
@@ -432,6 +435,18 @@ fun StaffScreen(
                                             contentDescription = "Delete Staff",
                                             tint = DexError
                                         )
+                                    }
+                                }
+
+                                if (isAdmin && !emp.role.contains("admin", ignoreCase = true)) {
+                                    TextButton(
+                                        onClick = { employeeForPermissions = emp },
+                                        modifier = Modifier.testTag("access_staff_${emp.id}"),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = DexOrange)
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Access", color = DexOrange, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold))
                                     }
                                 }
                             }
@@ -826,4 +841,164 @@ fun StaffScreen(
             containerColor = DexNavySurface
         )
     }
+
+    employeeForPermissions?.let { emp ->
+        StaffPermissionsDialog(
+            employee = emp,
+            repository = repository,
+            onDismiss = { employeeForPermissions = null },
+            onSaved = {
+                employeeForPermissions = null
+                Toast.makeText(context, "Access saved for ${emp.name}", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+}
+
+/**
+ * Per-employee screen/action allow-list editor (desktop parity).
+ * Loads the stored staff_permissions row, falling back to role defaults,
+ * and saves { screens, actions, pages } on conflict with employee_id.
+ */
+@Composable
+private fun StaffPermissionsDialog(
+    employee: Employee,
+    repository: DexRepository,
+    onDismiss: () -> Unit,
+    onSaved: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val roleKey = UserRole.fromString(employee.role).roleKey
+    var selectedScreens by remember(employee.id) {
+        mutableStateOf(com.example.domain.PermissionCatalog.defaultScreens(roleKey).toSet())
+    }
+    var selectedActions by remember(employee.id) {
+        mutableStateOf(com.example.domain.PermissionCatalog.defaultActions(roleKey).toSet())
+    }
+    var isLoading by remember(employee.id) { mutableStateOf(true) }
+    var isSaving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(employee.id) {
+        val stored = repository.getPermissionsForEmployee(employee.id)
+        if (stored != null) {
+            selectedScreens = stored.screens.toSet()
+            selectedActions = stored.actions.toSet()
+        }
+        isLoading = false
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!isSaving) onDismiss() },
+        title = {
+            Column {
+                Text("Staff access", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = DexOrange)
+                Text(
+                    "${employee.name} · ${UserRole.fromString(employee.role).displayName}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = DexTextSecondary
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            ) {
+                if (isLoading) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), color = DexOrange, strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Loading current access…", color = DexTextSecondary, style = MaterialTheme.typography.bodySmall)
+                    }
+                } else {
+                    Text("Screens this person can see", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = DexTextPrimary)
+                    Spacer(Modifier.height(6.dp))
+                    com.example.domain.PermissionCatalog.SCREENS.forEach { (id, label) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(label, style = MaterialTheme.typography.bodyMedium, color = DexTextPrimary, modifier = Modifier.weight(1f))
+                            Switch(
+                                checked = id in selectedScreens,
+                                onCheckedChange = { checked ->
+                                    selectedScreens = if (checked) selectedScreens + id else selectedScreens - id
+                                },
+                                modifier = Modifier.testTag("perm_screen_$id")
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text("Actions this person can do", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = DexTextPrimary)
+                    Spacer(Modifier.height(6.dp))
+                    com.example.domain.PermissionCatalog.ACTIONS.forEach { (id, label) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(label, style = MaterialTheme.typography.bodyMedium, color = DexTextPrimary, modifier = Modifier.weight(1f))
+                            Switch(
+                                checked = id in selectedActions,
+                                onCheckedChange = { checked ->
+                                    selectedActions = if (checked) selectedActions + id else selectedActions - id
+                                },
+                                modifier = Modifier.testTag("perm_action_$id")
+                            )
+                        }
+                    }
+                    if (selectedScreens.isEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text("Select at least one screen.", color = DexError, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                error?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, color = DexError, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (selectedScreens.isEmpty()) {
+                        error = "Select at least one screen."
+                        return@Button
+                    }
+                    isSaving = true
+                    scope.launch {
+                        val grant = com.example.domain.PermissionGrant(
+                            screens = com.example.domain.PermissionCatalog.SCREEN_IDS.filter { it in selectedScreens },
+                            actions = com.example.domain.PermissionCatalog.ACTION_IDS.filter { it in selectedActions }
+                        )
+                        val res = repository.savePermissionsForEmployee(employee.id, grant)
+                        isSaving = false
+                        if (res.isSuccess) {
+                            onSaved()
+                        } else {
+                            error = res.exceptionOrNull()?.message ?: "Could not save access."
+                        }
+                    }
+                },
+                enabled = !isSaving && !isLoading,
+                colors = ButtonDefaults.buttonColors(containerColor = DexOrange, contentColor = Color.White),
+                modifier = Modifier.testTag("save_permissions_button")
+            ) {
+                if (isSaving) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Saving…")
+                } else {
+                    Text("Save access", fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isSaving) {
+                Text("Cancel", color = DexTextSecondary)
+            }
+        },
+        containerColor = DexNavySurface
+    )
 }

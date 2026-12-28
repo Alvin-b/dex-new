@@ -345,7 +345,7 @@ fun PackageDetailsScreen(
                             onViewEvidence = { notifId ->
                                 selectedEvidenceId = notifId
                             },
-                            onLinkPayment = if (data.status != PackageStatusHelper.STATUS_PAID && onLinkPayment != null) {
+                            onLinkPayment = if (data.paymentStatus != PackageStatusHelper.PAY_PAID && !data.isReleased && onLinkPayment != null) {
                                 {
                                     onClose()
                                     onLinkPayment()
@@ -376,7 +376,8 @@ fun PackageDetailsScreen(
                         Spacer(Modifier.height(8.dp))
 
                         // Operational Footer Action (Link Payment, Release & Update Status)
-                        val isPaid = data.status == PackageStatusHelper.STATUS_PAID
+                        val isPaid = data.paymentStatus == PackageStatusHelper.PAY_PAID || data.isReleased
+                        val canRelease = data.paymentStatus == PackageStatusHelper.PAY_PAID && !data.isReleased
                         if (!isPaid && onLinkPayment != null) {
                             OutlinedButton(
                                 onClick = {
@@ -401,7 +402,7 @@ fun PackageDetailsScreen(
                             Spacer(Modifier.height(8.dp))
                         }
                         if (session.role != UserRole.FINANCE_MANAGER) {
-                            if (!isPaid && onRelease != null) {
+                            if (onRelease != null && (canRelease || !isPaid)) {
                                 Button(
                                     onClick = {
                                         onClose()
@@ -420,7 +421,7 @@ fun PackageDetailsScreen(
                                     Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        text = "Release Cargo",
+                                        text = if (canRelease) "Release Cargo (Handover)" else "Mark Paid & Release",
                                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
                                     )
                                 }
@@ -1374,17 +1375,29 @@ private fun DetailRow(
 }
 
 /**
- * Status Pill badge (Paid / Unpaid)
+ * Status Pill badge (Paid / Part paid / Invoice / Released / Unpaid)
  */
 @Composable
 private fun StatusPill(status: String) {
-    val isPaid = status.equals(PackageStatusHelper.STATUS_PAID, ignoreCase = true) ||
-            status.equals("cleared", ignoreCase = true) ||
-            status.equals("collected", ignoreCase = true)
-
-    val bgColor = if (isPaid) DexSuccess.copy(alpha = 0.15f) else DexWarning.copy(alpha = 0.15f)
-    val textColor = if (isPaid) DexSuccess else DexWarning
-    val dotColor = if (isPaid) DexSuccess else DexWarning
+    val label = when {
+        status.equals(PackageStatusHelper.STATUS_RELEASED, ignoreCase = true) ||
+            status.equals("collected", ignoreCase = true) -> PackageStatusHelper.STATUS_RELEASED
+        status.equals(PackageStatusHelper.STATUS_PAID, ignoreCase = true) ||
+            status.equals("cleared", ignoreCase = true) -> PackageStatusHelper.STATUS_PAID
+        status.equals(PackageStatusHelper.STATUS_PART_PAID, ignoreCase = true) -> PackageStatusHelper.STATUS_PART_PAID
+        status.equals(PackageStatusHelper.STATUS_INVOICE, ignoreCase = true) -> PackageStatusHelper.STATUS_INVOICE
+        else -> PackageStatusHelper.STATUS_UNPAID
+    }
+    val base = when (label) {
+        PackageStatusHelper.STATUS_PAID -> DexSuccess
+        PackageStatusHelper.STATUS_PART_PAID -> DexGold
+        PackageStatusHelper.STATUS_INVOICE -> DexPurple
+        PackageStatusHelper.STATUS_RELEASED -> DexCyan
+        else -> DexWarning
+    }
+    val bgColor = base.copy(alpha = 0.15f)
+    val textColor = base
+    val dotColor = base
 
     Surface(
         color = bgColor,
@@ -1402,7 +1415,7 @@ private fun StatusPill(status: String) {
             )
             Spacer(Modifier.width(4.dp))
             Text(
-                text = if (isPaid) "PAID" else "UNPAID",
+                text = label.uppercase(),
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                 color = textColor
             )

@@ -6,7 +6,100 @@ import com.squareup.moshi.JsonClass
 object PackageStatusHelper {
     const val STATUS_UNPAID = "Unpaid"
     const val STATUS_PAID = "Paid"
+    const val STATUS_PART_PAID = "Part paid"
+    const val STATUS_INVOICE = "Invoice"
+    const val STATUS_RELEASED = "Released"
 
+    const val PAY_UNPAID = "unpaid"
+    const val PAY_PART_PAID = "part_paid"
+    const val PAY_PAID = "paid"
+    const val PAY_INVOICE = "invoice"
+
+    private val paidStatuses = setOf("paid", "cleared", "collected", "released")
+    private val releasedStatuses = setOf("collected", "released")
+
+    /** Mirrors desktop packagePaymentStatus(): a stored payment_status wins. */
+    fun normalizePaymentStatus(raw: String?): String? {
+        val s = raw?.lowercase()?.trim()?.replace(" ", "_")?.replace("-", "_") ?: return null
+        return if (s in setOf(PAY_UNPAID, PAY_PART_PAID, PAY_PAID, PAY_INVOICE)) s else null
+    }
+
+    fun paymentStatusOf(paymentStatus: String?, status: String?, paidAt: String?): String {
+        normalizePaymentStatus(paymentStatus)?.let { return it }
+        val legacy = status?.lowercase()?.trim() ?: ""
+        if (!paidAt.isNullOrBlank() || legacy in paidStatuses) return PAY_PAID
+        return PAY_UNPAID
+    }
+
+    /** Mirrors desktop packageIsReleased(): collected_at or collected/released status. */
+    fun isReleasedOf(status: String?, collectedAt: String?): Boolean =
+        !collectedAt.isNullOrBlank() || (status?.lowercase()?.trim() in releasedStatuses)
+
+    /**
+     * Mirrors the desktop roadmap rule: paid/cleared packages count as released
+     * for dashboard metrics and Overstayed exclusion. Physical handover is
+     * separate (see isReleasedOf / canBeCollected).
+     */
+    fun countsAsReleasedOf(
+        paymentStatus: String?,
+        status: String?,
+        paidAt: String?,
+        clearedAt: String?,
+        collectedAt: String?
+    ): Boolean {
+        if (paymentStatusOf(paymentStatus, status, paidAt) == PAY_PAID) return true
+        if (isReleasedOf(status, collectedAt)) return true
+        if (status?.lowercase()?.trim() in paidStatuses) return true
+        return !clearedAt.isNullOrBlank()
+    }
+
+    fun waitingSinceOf(
+        registeredAt: String?,
+        importedAt: String?,
+        arrivedAt: String?,
+        createdAt: String?,
+        clearedAt: String?
+    ): String? = listOfNotNull(registeredAt, importedAt, arrivedAt, createdAt, clearedAt)
+        .firstOrNull { it.isNotBlank() }
+
+    fun daysWaitingSince(iso: String?, nowMs: Long = System.currentTimeMillis()): Int {
+        val t = parseIsoMs(iso) ?: return 0
+        return maxOf(0L, (nowMs - t) / 86_400_000L).toInt()
+    }
+
+    fun parseIsoMs(iso: String?): Long? {
+        val value = iso?.trim().takeIf { !it.isNullOrBlank() } ?: return null
+        val utc = java.util.TimeZone.getTimeZone("UTC")
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+            "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS",
+            "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd"
+        )
+        for (pattern in patterns) {
+            try {
+                val fmt = java.text.SimpleDateFormat(pattern, java.util.Locale.US)
+                fmt.timeZone = utc
+                fmt.isLenient = false
+                return fmt.parse(value)?.time
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    fun paymentLabel(paymentStatus: String): String = when (paymentStatus) {
+        PAY_PART_PAID -> STATUS_PART_PAID
+        PAY_PAID -> STATUS_PAID
+        PAY_INVOICE -> STATUS_INVOICE
+        else -> STATUS_UNPAID
+    }
+
+    /** Legacy string-only mapping kept for call sites that only have a status. */
     fun toDisplayStatus(rawStatus: String?): String {
         val s = rawStatus?.lowercase()?.trim() ?: ""
         return when (s) {
@@ -15,8 +108,11 @@ object PackageStatusHelper {
         }
     }
 
-    fun toBackendStatus(displayStatus: String): String {
-        return if (displayStatus.equals(STATUS_PAID, ignoreCase = true)) "paid" else "unpaid"
+    fun toBackendStatus(displayStatus: String): String = when (displayStatus.lowercase().trim()) {
+        "paid" -> PAY_PAID
+        "part paid", "part_paid" -> PAY_PART_PAID
+        "invoice" -> PAY_INVOICE
+        else -> PAY_UNPAID
     }
 }
 
@@ -27,7 +123,9 @@ data class UserSession(
     val email: String,
     val role: UserRole,
     val accessToken: String,
-    val refreshToken: String? = null
+    val refreshToken: String? = null,
+    /** employees.id for this user (permission + package-ownership lookups). */
+    val employeeId: String = ""
 )
 
 @JsonClass(generateAdapter = true)
@@ -74,7 +172,17 @@ data class CargoPackage(
     @Json(name = "container_position") val container_position: String? = null,
     @Json(name = "date_and_signature") val date_and_signature: String? = null,
     @Json(name = "manifest_data") val manifest_data: Map<String, Any?>? = null,
-    @Json(name = "cargo_lines") val cargo_lines: List<ManifestCargoLine>? = null
+    @Json(name = "cargo_lines") val cargo_lines: List<ManifestCargoLine>? = null,
+    @Json(name = "payment_status") val payment_status: String? = null,
+    @Json(name = "commission_employee_id") val commission_employee_id: String? = null,
+    @Json(name = "location") val location: String? = null,
+    @Json(name = "warehouse_location") val warehouse_location: String? = null,
+    @Json(name = "assigned_to") val assigned_to: String? = null,
+    @Json(name = "registered_by") val registered_by: String? = null,
+    @Json(name = "arrived_at") val arrived_at: String? = null,
+    @Json(name = "created_at") val created_at: String? = null,
+    @Json(name = "updated_at") val updated_at: String? = null,
+    @Json(name = "chargeable_weight") val chargeable_weight: Double? = null
 ) {
     val effectiveWarehouseReceipt: String?
         get() = warehouse_receipt ?: warehouse_receipt_number ?: (manifest_data?.get("warehouse_receipt_number") as? String)
@@ -147,16 +255,48 @@ data class CargoPackage(
         get() = volume_cbm ?: 0.0
 
     val displayStatus: String
-        get() = PackageStatusHelper.toDisplayStatus(status)
+        get() = if (isReleased) PackageStatusHelper.STATUS_RELEASED
+        else PackageStatusHelper.paymentLabel(paymentStatus)
 
+    /** Normalized payment state: unpaid / part_paid / paid / invoice. */
+    val paymentStatus: String
+        get() = PackageStatusHelper.paymentStatusOf(payment_status, status, paid_at)
+
+    /** Physically handed over: collected_at set, or status collected/released. */
+    val isReleased: Boolean
+        get() = PackageStatusHelper.isReleasedOf(status, collected_at)
+
+    /** Desktop isPaidPackage: fully paid, or already handed over. */
     val isPaid: Boolean
-        get() = displayStatus == PackageStatusHelper.STATUS_PAID
+        get() = paymentStatus == PackageStatusHelper.PAY_PAID || isReleased
 
+    /** Paid/cleared counts as released for dashboard metrics and Overstayed exclusion. */
+    val countsAsReleased: Boolean
+        get() = PackageStatusHelper.countsAsReleasedOf(payment_status, status, paid_at, cleared_at, collected_at)
+
+    /** Kept for dashboard/finance call sites: now means countsAsReleased. */
     val isClearedOrBeyond: Boolean
-        get() = isPaid
+        get() = countsAsReleased
 
+    /** Ready for physical handover: fully paid but not yet collected. */
     val canBeCollected: Boolean
-        get() = isPaid
+        get() = paymentStatus == PackageStatusHelper.PAY_PAID && !isReleased
+
+    val effectiveLocation: String?
+        get() = location?.takeIf { it.isNotBlank() } ?: warehouse_location?.takeIf { it.isNotBlank() }
+
+    val waitingSince: String?
+        get() = PackageStatusHelper.waitingSinceOf(registered_at, imported_at, arrived_at, created_at, cleared_at)
+
+    val daysWaiting: Int
+        get() = PackageStatusHelper.daysWaitingSince(waitingSince)
+
+    /** Employee accountable for follow-up (desktop followOwner order). */
+    val followOwnerRef: String?
+        get() = commission_employee_id?.takeIf { it.isNotBlank() }
+            ?: sales_rep?.takeIf { it.isNotBlank() }
+            ?: assigned_to?.takeIf { it.isNotBlank() }
+            ?: registered_by?.takeIf { it.isNotBlank() }
 
     val salesRep: String?
         get() = sales_rep
@@ -394,7 +534,11 @@ data class PackageDetails(
     val salesRep: String? = null,
     val paymentMode: String? = null,
     val dateAndSignature: String? = null,
-    val paymentNotificationId: String? = null
+    val paymentNotificationId: String? = null,
+    /** Normalized payment state (unpaid/part_paid/paid/invoice). */
+    val paymentStatus: String = PackageStatusHelper.PAY_UNPAID,
+    /** Physically handed over (collected_at set). */
+    val isReleased: Boolean = false
 )
 
 
@@ -492,11 +636,16 @@ sealed class MpesaPaymentResult {
 @JsonClass(generateAdapter = true)
 data class Announcement(
     @Json(name = "id") val id: String = "",
-    @Json(name = "title") val title: String = "",
-    @Json(name = "body") val body: String = "",
-    @Json(name = "target_role") val targetRole: String? = "all",
+    @Json(name = "message") val message: String = "",
+    @Json(name = "target") val target: String = "all",
+    @Json(name = "sender") val sender: String? = null,
+    @Json(name = "timestamp") val timestamp: String? = null,
     @Json(name = "created_at") val createdAt: String? = null
-)
+) {
+    /** Legacy aliases kept for any existing call sites. */
+    val body: String get() = message
+    val targetRole: String get() = target
+}
 
 fun CargoPackage.toPackageDetails(childLinesOverride: List<ManifestCargoLine>? = null): PackageDetails {
     val lines = childLinesOverride ?: effectiveCargoLines
@@ -538,7 +687,8 @@ fun CargoPackage.toPackageDetails(childLinesOverride: List<ManifestCargoLine>? =
         salesRep = sales_rep,
         paymentMode = payment_mode,
         dateAndSignature = effectiveDateAndSignature,
-        paymentNotificationId = null
+        paymentNotificationId = null,
+        paymentStatus = paymentStatus,
+        isReleased = isReleased
     )
 }
-

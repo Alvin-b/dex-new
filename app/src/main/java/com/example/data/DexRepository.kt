@@ -310,10 +310,12 @@ class DexRepository(
             } catch (_: Throwable) {}
 
             // Try employee record for additional name
+            var employeeId = ""
             try {
                 val empResp = supabaseApi.getEmployees(userIdFilter = "eq.${user.id}")
                 if (empResp.isSuccessful && !empResp.body().isNullOrEmpty()) {
                     val emp = empResp.body()!!.first()
+                    employeeId = emp.id.orEmpty()
                     if (!emp.fullName.isNullOrBlank()) {
                         resolvedName = emp.fullName
                     }
@@ -329,7 +331,8 @@ class DexRepository(
                 email = email,
                 role = role,
                 accessToken = accessToken,
-                refreshToken = refreshToken
+                refreshToken = refreshToken,
+                employeeId = employeeId
             )
 
             sessionManager.saveSession(session)
@@ -507,16 +510,93 @@ class DexRepository(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val now = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).format(java.util.Date())
         try {
-            val backendStatus = when (newStatus.lowercase()) {
-                "paid", "cleared", "collected", "released" -> "cleared"
-                else -> "unpaid"
+            // Desktop parity: payment state, customs clearance and physical
+            // handover are separate. "paid"/"part_paid"/"unpaid"/"invoice"
+            // set payment_status only; "cleared" stamps cleared_at only;
+            // "collected"/"released" hand the cargo over (collected_at).
+            val existing = try {
+                database.cargoPackageDao().getPackageById(packageId)?.toDomain()
+            } catch (_: Throwable) { null }
+            val key = newStatus.lowercase().trim()
+
+            val updates = mutableMapOf<String, Any?>("updated_at" to now)
+            var nextStatus = existing?.status ?: "registered"
+            var nextPaymentStatus = existing?.payment_status
+            var nextPaidAt = existing?.paid_at
+            var nextClearedAt = existing?.cleared_at
+            var nextCollectedAt = existing?.collected_at
+            var nextPaymentMethod = existing?.payment_method
+            var nextPaymentRef = existing?.payment_ref
+            var nextCost = existing?.cost
+
+            when (key) {
+                "paid", "part_paid", "part paid", "unpaid", "invoice" -> {
+                    val pay = when (key) {
+                        "part paid" -> "part_paid"
+                        else -> key
+                    }
+                    updates["payment_status"] = pay
+                    nextPaymentStatus = pay
+                    if (pay == "paid") {
+                        updates["paid_at"] = now
+                        nextPaidAt = now
+                    }
+                    if (!paymentRef.isNullOrBlank()) {
+                        updates["payment_ref"] = paymentRef
+                        nextPaymentRef = paymentRef
+                    }
+                    if (!paymentMethod.isNullOrBlank()) {
+                        updates["payment_method"] = paymentMethod
+                        nextPaymentMethod = paymentMethod
+                    }
+                }
+                "cleared" -> {
+                    updates["cleared_at"] = now
+                    nextClearedAt = now
+                    if (!paymentRef.isNullOrBlank()) {
+                        updates["payment_ref"] = paymentRef
+                        nextPaymentRef = paymentRef
+                    }
+                    if (!paymentMethod.isNullOrBlank()) {
+                        updates["payment_method"] = paymentMethod
+                        nextPaymentMethod = paymentMethod
+                    }
+                }
+                "collected", "released" -> {
+                    // Physical release goes through the backend when possible;
+                    // it only stamps collected_at and never touches payment.
+                    var backendOk = false
+                    try {
+                        val bearer = freshAdminBearer()
+                        var resp = backendApi.releasePackage(bearer, packageId)
+                        if (!resp.isSuccessful && resp.code() == 401 && refreshSession()) {
+                            resp = backendApi.releasePackage(freshAdminBearer(), packageId)
+                        }
+                        backendOk = resp.isSuccessful
+                    } catch (_: Throwable) {}
+                    if (!backendOk) {
+                        updates["collected_at"] = now
+                        updates["status"] = "collected"
+                    }
+                    nextCollectedAt = now
+                    nextStatus = "collected"
+                    if (!paymentRef.isNullOrBlank()) {
+                        updates["payment_ref"] = paymentRef
+                        nextPaymentRef = paymentRef
+                    }
+                    if (!paymentMethod.isNullOrBlank()) {
+                        updates["payment_method"] = paymentMethod
+                        nextPaymentMethod = paymentMethod
+                    }
+                }
+                else -> {
+                    updates["status"] = newStatus
+                    nextStatus = newStatus
+                }
             }
-            val updates = mutableMapOf<String, Any?>(
-                "status" to backendStatus,
-                "updated_at" to now
-            )
             if (cost != null && cost >= 0) {
                 updates["cost"] = cost
+                nextCost = cost
             }
             if (!collectorName.isNullOrBlank()) {
                 updates["consignee"] = collectorName
@@ -524,43 +604,43 @@ class DexRepository(
             if (!collectorPhone.isNullOrBlank()) {
                 updates["phone"] = collectorPhone
             }
-            if (backendStatus == "cleared") {
-                updates["cleared_at"] = now
-                updates["paid_at"] = now
-                updates["collected_at"] = now
-                if (!paymentRef.isNullOrBlank()) updates["payment_ref"] = paymentRef
-                if (!paymentMethod.isNullOrBlank()) updates["payment_method"] = paymentMethod
-            }
-            val resp = supabaseApi.updateCargoPackage(idFilter = "eq.$packageId", updates = updates)
-            if (backendStatus == "cleared") {
-                if (cost != null && cost >= 0) {
-                    database.cargoPackageDao().updateStatusPaymentAndCost(packageId, "cleared", now, now, cost)
-                } else {
-                    database.cargoPackageDao().updateStatusAndPayment(packageId, "cleared", now, now)
-                }
-            } else {
-                database.cargoPackageDao().updateStatus(packageId, "unpaid")
-                if (cost != null && cost >= 0) {
-                    database.cargoPackageDao().updateCost(packageId, cost)
-                }
-            }
+            try {
+                supabaseApi.updateCargoPackage(idFilter = "eq.$packageId", updates = updates)
+            } catch (_: Throwable) {}
+            try {
+                database.cargoPackageDao().updateLifecycle(
+                    id = packageId,
+                    status = nextStatus,
+                    paymentStatus = nextPaymentStatus,
+                    paidAt = nextPaidAt,
+                    clearedAt = nextClearedAt,
+                    collectedAt = nextCollectedAt,
+                    paymentMethod = nextPaymentMethod,
+                    paymentRef = nextPaymentRef,
+                    cost = nextCost
+                )
+            } catch (_: Throwable) {}
             Result.success(Unit)
         } catch (e: Throwable) {
-            val backendStatus = if (newStatus.lowercase() in listOf("paid", "cleared", "collected", "released")) "cleared" else "unpaid"
-            if (backendStatus == "cleared") {
-                if (cost != null && cost >= 0) {
-                    database.cargoPackageDao().updateStatusPaymentAndCost(packageId, "cleared", now, now, cost)
-                } else {
-                    database.cargoPackageDao().updateStatusAndPayment(packageId, "cleared", now, now)
-                }
-            } else {
-                database.cargoPackageDao().updateStatus(packageId, "unpaid")
-                if (cost != null && cost >= 0) {
-                    database.cargoPackageDao().updateCost(packageId, cost)
-                }
-            }
-            Result.success(Unit)
+            Result.failure(e)
         }
+    }
+
+    /**
+     * Physical cargo handover. Requires the package to be fully paid and not
+     * already released (desktop releaseCargo). Calls the backend release
+     * endpoint; falls back to stamping collected_at directly.
+     */
+    suspend fun releaseCargo(packageId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val existing = try {
+            database.cargoPackageDao().getPackageById(packageId)?.toDomain()
+        } catch (_: Throwable) { null }
+        if (existing != null && !existing.canBeCollected) {
+            return@withContext Result.failure(
+                IllegalStateException("Package is not ready for release (fully paid and not yet collected required).")
+            )
+        }
+        updatePackageStatus(packageId = packageId, newStatus = "collected")
     }
 
     suspend fun track(trackingNumber: String): TrackingResponse = withContext(Dispatchers.IO) {
@@ -909,11 +989,12 @@ class DexRepository(
                 )
             } catch (_: Throwable) {}
 
-            // Update local and server packages as cleared/paid
+            // Linked evidence marks the packages Paid (payment only; physical
+            // release stays a separate action, as on desktop).
             allocations.forEach { alloc ->
                 updatePackageStatus(
                     packageId = alloc.package_id,
-                    newStatus = "cleared",
+                    newStatus = "paid",
                     paymentRef = notificationId,
                     paymentMethod = "PAYMENT_EVIDENCE"
                 )
@@ -939,7 +1020,7 @@ class DexRepository(
             allocations.forEach { alloc ->
                 updatePackageStatus(
                     packageId = alloc.package_id,
-                    newStatus = "cleared",
+                    newStatus = "paid",
                     paymentRef = notificationId,
                     paymentMethod = "PAYMENT_EVIDENCE"
                 )
@@ -1196,7 +1277,14 @@ class DexRepository(
                 "cost" to (pkg.cost ?: 0.0),
                 "status" to (pkg.status.ifBlank { "registered" }),
                 "registered_at" to (pkg.registered_at ?: now),
-                "sales_rep" to pkg.sales_rep
+                "sales_rep" to pkg.sales_rep,
+                "payment_status" to pkg.payment_status,
+                "commission_employee_id" to pkg.commission_employee_id,
+                "location" to pkg.location,
+                "warehouse_location" to pkg.warehouse_location,
+                "assigned_to" to pkg.assigned_to,
+                "registered_by" to pkg.registered_by,
+                "chargeable_weight" to pkg.chargeable_weight
             )
             val resp = supabaseApi.createCargoPackage(body = body)
             val created = if (resp.isSuccessful && !resp.body().isNullOrEmpty()) {
@@ -1223,9 +1311,9 @@ class DexRepository(
         // Calculate from live cargo_packages in DB/Room
         val packages = database.cargoPackageDao().getAllPackages().map { it.toDomain() }
         val employees = getEmployees()
-        val clearedStatuses = setOf("cleared", "collected", "released")
-        val clearedPackages = packages.filter { it.status.lowercase() in clearedStatuses }
-        val pendingPackages = packages.filter { it.status.lowercase() !in clearedStatuses }
+        // Desktop roadmap rule: paid/cleared counts as released for metrics.
+        val clearedPackages = packages.filter { it.countsAsReleased }
+        val pendingPackages = packages.filter { !it.countsAsReleased }
 
         val totalRevenue = clearedPackages.sumOf { it.cost ?: 0.0 }
         val outstandingValue = pendingPackages.sumOf { it.cost ?: 0.0 }
@@ -1254,6 +1342,119 @@ class DexRepository(
             employeeCommissions = employeeCommissions
         )
     }
+
+    // ------------------------------------------------------------------
+    // Staff permissions (public.staff_permissions) — desktop parity.
+    // Fail-soft: any error returns the role defaults so an unapplied
+    // migration or missing table never locks staff out.
+    // ------------------------------------------------------------------
+
+    suspend fun getPermissionsForEmployee(employeeId: String): PermissionGrant? =
+        withContext(Dispatchers.IO) {
+            if (employeeId.isBlank()) return@withContext null
+            try {
+                val resp = supabaseApi.getStaffPermissions(employeeIdFilter = "eq.$employeeId")
+                if (resp.isSuccessful) {
+                    val row = resp.body()?.firstOrNull()
+                    val perms = row?.get("permissions") as? Map<*, *>
+                    val normalized = perms?.entries?.associate { it.key.toString() to it.value }
+                    return@withContext PermissionCatalog.fromStored(normalized)
+                }
+            } catch (_: Throwable) {}
+            null
+        }
+
+    suspend fun savePermissionsForEmployee(
+        employeeId: String,
+        grant: PermissionGrant
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val now = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US)
+                .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
+                .format(java.util.Date())
+            val body = mapOf<String, Any?>(
+                "employee_id" to employeeId,
+                "permissions" to PermissionCatalog.toStored(grant),
+                "updated_at" to now
+            )
+            val resp = supabaseApi.upsertStaffPermissions(body = body)
+            if (resp.isSuccessful) Result.success(Unit)
+            else Result.failure(IllegalStateException("Save failed (${resp.code()})"))
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Resolve the signed-in user's effective grant: employees lookup by
+     * user_id, then staff_permissions. Admins always get full access.
+     * Result is cached in SessionManager (desktop dexAccess/dexPerm).
+     */
+    suspend fun resolveMyPermissions(session: UserSession): PermissionGrant =
+        withContext(Dispatchers.IO) {
+            if (session.role == UserRole.ADMIN) {
+                return@withContext PermissionGrant(PermissionCatalog.SCREEN_IDS, PermissionCatalog.ACTION_IDS)
+            }
+            var employeeId = session.employeeId
+            if (employeeId.isBlank()) {
+                try {
+                    val empResp = supabaseApi.getEmployees(userIdFilter = "eq.${session.id}")
+                    if (empResp.isSuccessful && !empResp.body().isNullOrEmpty()) {
+                        employeeId = empResp.body()!!.first().id.orEmpty()
+                        if (employeeId.isNotBlank()) {
+                            sessionManager.saveSession(session.copy(employeeId = employeeId))
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
+            val grant = getPermissionsForEmployee(employeeId)
+                ?: PermissionCatalog.defaultsFor(session.role.roleKey)
+            try { sessionManager.savePermissions(grant) } catch (_: Throwable) {}
+            grant
+        }
+
+    // ------------------------------------------------------------------
+    // Announcements (public.broadcast_messages) — desktop parity.
+    // ------------------------------------------------------------------
+
+    suspend fun getBroadcasts(): List<Announcement> = withContext(Dispatchers.IO) {
+        try {
+            val resp = supabaseApi.getBroadcastMessages()
+            if (resp.isSuccessful) resp.body().orEmpty() else emptyList()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    suspend fun sendBroadcast(message: String, target: String, sender: String): Result<Announcement> =
+        withContext(Dispatchers.IO) {
+            try {
+                val trimmed = message.trim()
+                require(trimmed.isNotEmpty()) { "Message is empty" }
+                val nowMs = System.currentTimeMillis()
+                val ts = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US)
+                    .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
+                    .format(java.util.Date(nowMs))
+                val id = "BC-$nowMs-" + (100000000000L + (Math.random() * 900000000000L).toLong()).toString()
+                val body = mapOf<String, Any?>(
+                    "id" to id,
+                    "message" to trimmed,
+                    "target" to target.ifBlank { "all" },
+                    "sender" to sender.ifBlank { "Admin" },
+                    "timestamp" to ts,
+                    "created_at" to ts
+                )
+                val resp = supabaseApi.createBroadcastMessage(body = body)
+                val created = resp.body()?.firstOrNull()
+                if (resp.isSuccessful && created != null) {
+                    Result.success(created)
+                } else {
+                    Result.failure(IllegalStateException("Send failed (${resp.code()})"))
+                }
+            } catch (e: Throwable) {
+                Result.failure(e)
+            }
+        }
 
     suspend fun createEmployee(request: CreateEmployeeRequest): Result<Employee> = withContext(Dispatchers.IO) {
         val bearer = freshAdminBearer()

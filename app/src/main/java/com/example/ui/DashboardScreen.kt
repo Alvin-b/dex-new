@@ -45,6 +45,9 @@ sealed class DashboardTab(val title: String, val icon: ImageVector) {
     object Commissions : DashboardTab("Commissions", Icons.Default.AttachMoney)
     object Finance : DashboardTab("Finance", Icons.Default.AccountBalance)
     object Staff : DashboardTab("Staff", Icons.Default.Group)
+    object Overstayed : DashboardTab("Overstayed", Icons.Default.AccessTime)
+    object Announcements : DashboardTab("Announce", Icons.Default.Campaign)
+    object ReleaseQueue : DashboardTab("Release", Icons.Default.AssignmentTurnedIn)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -54,8 +57,32 @@ fun DashboardScreen(
     repository: DexRepository,
     onLogout: () -> Unit
 ) {
-    val bottomTabs = remember(session.role) {
-        if (session.role == UserRole.FINANCE_MANAGER) {
+    // Effective staff_permissions grant (desktop parity). Admins always see
+    // everything; other roles fall back to role defaults until the stored
+    // row resolves, then the cached grant takes over.
+    var permissionGrant by remember {
+        mutableStateOf(
+            if (session.role == UserRole.ADMIN) {
+                com.example.domain.PermissionGrant(
+                    com.example.domain.PermissionCatalog.SCREEN_IDS,
+                    com.example.domain.PermissionCatalog.ACTION_IDS
+                )
+            } else {
+                com.example.domain.PermissionCatalog.defaultsFor(session.role.roleKey)
+            }
+        )
+    }
+    LaunchedEffect(session.id, session.role) {
+        if (session.role != UserRole.ADMIN) {
+            permissionGrant = repository.resolveMyPermissions(session)
+        }
+    }
+    val grant = permissionGrant
+    fun canSee(screenId: String): Boolean =
+        session.role == UserRole.ADMIN || grant.canSee(screenId)
+
+    val bottomTabs = remember(session.role, grant) {
+        val roleTabs = if (session.role == UserRole.FINANCE_MANAGER) {
             listOf(
                 DashboardTab.Dashboard,
                 DashboardTab.Packages,
@@ -71,11 +98,36 @@ fun DashboardScreen(
                 DashboardTab.Payments
             )
         }
+        val screenFor = mapOf(
+            DashboardTab.Dashboard to "overview",
+            DashboardTab.Register to "manifests",
+            DashboardTab.Packages to "packages",
+            DashboardTab.Tracking to "tracking",
+            DashboardTab.Payments to "payments",
+            DashboardTab.Finance to "finance_invoices",
+            DashboardTab.Commissions to "commissions",
+            DashboardTab.Staff to "staff",
+            DashboardTab.Overstayed to "overstayed",
+            DashboardTab.Announcements to "announcements",
+            DashboardTab.ReleaseQueue to "release_queue"
+        )
+        val filtered = roleTabs.filter { tab ->
+            val screen = screenFor[tab]
+            session.role == UserRole.ADMIN ||
+                screen == "tracking" ||
+                (screen != null && grant.canSee(screen))
+        }
+        filtered.ifEmpty { listOf(DashboardTab.Dashboard) }
     }
 
     var selectedTabIndex by remember { mutableStateOf(0) }
     var activeTrackingNumber by remember { mutableStateOf("") }
     var secondaryTab by remember { mutableStateOf<DashboardTab?>(null) }
+    var packagesCategory by remember { mutableStateOf("all") }
+    var broadcasts by remember { mutableStateOf<List<com.example.domain.Announcement>>(emptyList()) }
+    var isSendingBroadcast by remember { mutableStateOf(false) }
+    var broadcastError by remember { mutableStateOf<String?>(null) }
+    val broadcastScope = rememberCoroutineScope()
 
     val currentTab = secondaryTab ?: bottomTabs.getOrElse(selectedTabIndex) { DashboardTab.Dashboard }
 
@@ -161,6 +213,12 @@ fun DashboardScreen(
                     onOpenCommissions = { secondaryTab = DashboardTab.Commissions },
                     onOpenStaff = { secondaryTab = DashboardTab.Staff },
                     onOpenFinance = { navigateToTab(DashboardTab.Finance) },
+                    onOpenOverstayed = { secondaryTab = DashboardTab.Overstayed },
+                    onOpenReleaseQueue = {
+                        packagesCategory = "ready_release"
+                        navigateToTab(DashboardTab.Packages)
+                    },
+                    onOpenAnnouncements = { secondaryTab = DashboardTab.Announcements },
                     onTrackPackage = { trk ->
                         activeTrackingNumber = trk
                         navigateToTab(DashboardTab.Tracking)
@@ -178,6 +236,8 @@ fun DashboardScreen(
                 DashboardTab.Packages -> PackagesScreen(
                     session = session,
                     repository = repository,
+                    initialCategory = packagesCategory,
+                    permissionGrant = grant,
                     onTrackPackage = { trk ->
                         activeTrackingNumber = trk
                         navigateToTab(DashboardTab.Tracking)
@@ -205,6 +265,66 @@ fun DashboardScreen(
                     repository = repository,
                     initialTrackingNumber = activeTrackingNumber
                 )
+                DashboardTab.Overstayed -> {
+                    val pkgs by repository.packagesFlow.collectAsStateWithLifecycle()
+                    var emps by remember { mutableStateOf<List<com.example.domain.Employee>>(emptyList()) }
+                    LaunchedEffect(Unit) {
+                        emps = try { repository.getEmployees() } catch (_: Throwable) { emptyList() }
+                    }
+                    OverstayedScreen(
+                        packages = pkgs,
+                        employees = emps,
+                        sessionName = session.name,
+                        sessionEmail = session.email,
+                        sessionEmployeeId = session.employeeId,
+                        sessionRole = session.role,
+                        canRemind = session.role == UserRole.ADMIN || grant.canDo("reminder"),
+                        onBack = { secondaryTab = null }
+                    )
+                }
+                DashboardTab.Announcements -> {
+                    LaunchedEffect(Unit) {
+                        broadcasts = repository.getBroadcasts()
+                    }
+                    AnnouncementsScreen(
+                        broadcasts = broadcasts,
+                        role = session.role,
+                        canAnnounce = session.role == UserRole.ADMIN || grant.canDo("announce"),
+                        senderName = session.name.ifBlank { session.email },
+                        onBack = { secondaryTab = null },
+                        isSending = isSendingBroadcast,
+                        sendError = broadcastError,
+                        onSend = { message, target ->
+                            broadcastScope.launch {
+                                isSendingBroadcast = true
+                                broadcastError = null
+                                val result = repository.sendBroadcast(
+                                    message = message,
+                                    target = target,
+                                    sender = session.name.ifBlank { session.email }
+                                )
+                                result.onSuccess {
+                                    broadcasts = repository.getBroadcasts()
+                                }.onFailure { e ->
+                                    broadcastError = e.message ?: "Could not send announcement"
+                                }
+                                isSendingBroadcast = false
+                            }
+                        }
+                    )
+                }
+                DashboardTab.ReleaseQueue -> {
+                    PackagesScreen(
+                        session = session,
+                        repository = repository,
+                        initialCategory = "ready_release",
+                        permissionGrant = grant,
+                        onTrackPackage = { trk ->
+                            activeTrackingNumber = trk
+                            navigateToTab(DashboardTab.Tracking)
+                        }
+                    )
+                }
             }
         }
     }
@@ -220,6 +340,9 @@ fun OverviewView(
     onOpenCommissions: () -> Unit,
     onOpenStaff: () -> Unit,
     onOpenFinance: () -> Unit,
+    onOpenOverstayed: () -> Unit = {},
+    onOpenReleaseQueue: () -> Unit = {},
+    onOpenAnnouncements: () -> Unit = {},
     onTrackPackage: (String) -> Unit,
     onLogout: () -> Unit
 ) {
@@ -291,10 +414,7 @@ fun OverviewView(
     // Employee-scoped calculations (no company metrics exposed)
     val myPackages = remember(packages, session) {
         if (session.role == UserRole.SALES_REP) {
-            packages.filter {
-                it.sales_rep?.contains(session.name, ignoreCase = true) == true ||
-                    it.sales_rep?.contains(session.email, ignoreCase = true) == true
-            }
+            packages.filter { it.belongsTo(session.employeeId, session.name, session.email) }
         } else {
             packages
         }
@@ -327,6 +447,15 @@ fun OverviewView(
 
     val unlinkedNotificationsCount = remember(realtimeNotifications) {
         realtimeNotifications.count { !it.status.equals("LINKED", ignoreCase = true) }
+    }
+
+    // Roadmap tiles: waiting 14+ days (excl. paid/cleared) and paid-but-not-
+    // yet-collected cargo ready for physical handover.
+    val overstayedCount = remember(myPackages) {
+        myPackages.count { !it.countsAsReleased && it.daysWaiting >= 14 }
+    }
+    val readyToReleaseCount = remember(myPackages) {
+        myPackages.count { it.canBeCollected }
     }
 
     val userInitials = remember(session.name) {
@@ -505,6 +634,22 @@ fun OverviewView(
                             onClick = onOpenFinance,
                             modifier = Modifier.weight(1f)
                         )
+                        QuickActionTile(
+                            icon = Icons.Default.AccessTime,
+                            label = "Overstayed",
+                            badge = overstayedCount.takeIf { it > 0 },
+                            accent = DexGold,
+                            onClick = onOpenOverstayed,
+                            modifier = Modifier.weight(1f).testTag("quick_action_overstayed")
+                        )
+                        QuickActionTile(
+                            icon = Icons.Default.AssignmentTurnedIn,
+                            label = "Release",
+                            badge = readyToReleaseCount.takeIf { it > 0 },
+                            accent = DexCyan,
+                            onClick = onOpenReleaseQueue,
+                            modifier = Modifier.weight(1f).testTag("quick_action_release")
+                        )
                     }
                     isCommissionEmployee -> {
                         QuickActionTile(
@@ -538,6 +683,22 @@ fun OverviewView(
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                        QuickActionTile(
+                            icon = Icons.Default.AccessTime,
+                            label = "Overstayed",
+                            badge = overstayedCount.takeIf { it > 0 },
+                            accent = DexGold,
+                            onClick = onOpenOverstayed,
+                            modifier = Modifier.weight(1f).testTag("quick_action_overstayed")
+                        )
+                        QuickActionTile(
+                            icon = Icons.Default.AssignmentTurnedIn,
+                            label = "Release",
+                            badge = readyToReleaseCount.takeIf { it > 0 },
+                            accent = DexCyan,
+                            onClick = onOpenReleaseQueue,
+                            modifier = Modifier.weight(1f).testTag("quick_action_release")
+                        )
                     }
                     else -> {
                         QuickActionTile(
@@ -561,6 +722,14 @@ fun OverviewView(
                             accent = DexSuccess,
                             onClick = onOpenPackages,
                             modifier = Modifier.weight(1f)
+                        )
+                        QuickActionTile(
+                            icon = Icons.Default.AccessTime,
+                            label = "Overstayed",
+                            badge = overstayedCount.takeIf { it > 0 },
+                            accent = DexGold,
+                            onClick = onOpenOverstayed,
+                            modifier = Modifier.weight(1f).testTag("quick_action_overstayed")
                         )
                     }
                 }

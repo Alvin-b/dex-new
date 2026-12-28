@@ -692,7 +692,7 @@ fun PaymentEvidenceScreen(
                         // Optimistically update state
                         packages = packages.map {
                             if (it.id in allocatedPkgIds) {
-                                it.copy(status = "cleared", paid_at = now, cleared_at = now)
+                                it.copy(payment_status = "paid", paid_at = now)
                             } else it
                         }
                         notifications = notifications.map {
@@ -1546,4 +1546,3 @@ fun MetricBox(
         }
     }
 }
-

@@ -34,6 +34,14 @@ interface BackendApi {
         @Body request: MarkPaidRequest
     ): Response<ResponseBody>
 
+    /** Physical handover only: sets collected_at. Payment state is untouched. */
+    @POST("api/public/packages/{packageId}/release")
+    suspend fun releasePackage(
+        @Header("Authorization") bearer: String? = null,
+        @Path("packageId") packageId: String,
+        @Body request: Map<String, @JvmSuppressWildcards Any?> = emptyMap()
+    ): Response<ResponseBody>
+
     @GET("api/public/revenue-summary")
     suspend fun getRevenueSummary(
         @Header("Authorization") bearer: String? = null

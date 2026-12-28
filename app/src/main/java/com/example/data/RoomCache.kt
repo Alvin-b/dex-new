@@ -47,10 +47,22 @@ data class CachedCargoPackage(
     val billing_rate: Double? = null,
     val item_description: String? = null,
     val container_position: String? = null,
+    val payment_status: String? = null,
+    val commission_employee_id: String? = null,
+    val location: String? = null,
+    val warehouse_location: String? = null,
+    val assigned_to: String? = null,
+    val registered_by: String? = null,
+    val arrived_at: String? = null,
+    val created_at: String? = null,
+    val updated_at: String? = null,
+    val chargeable_weight: Double? = null,
     val cached_at: Long = System.currentTimeMillis()
 ) {
     val isClearedOrBeyond: Boolean
-        get() = status.lowercase() in listOf("cleared", "collected", "released", "paid")
+        get() = com.example.domain.PackageStatusHelper.countsAsReleasedOf(
+            payment_status, status, paid_at, cleared_at, collected_at
+        )
 
     fun toDomain(): CargoPackage = CargoPackage(
         id = id,
@@ -90,7 +102,17 @@ data class CachedCargoPackage(
         billing_currency = billing_currency,
         billing_rate = billing_rate,
         item_description = item_description,
-        container_position = container_position
+        container_position = container_position,
+        payment_status = payment_status,
+        commission_employee_id = commission_employee_id,
+        location = location,
+        warehouse_location = warehouse_location,
+        assigned_to = assigned_to,
+        registered_by = registered_by,
+        arrived_at = arrived_at,
+        created_at = created_at,
+        updated_at = updated_at,
+        chargeable_weight = chargeable_weight
     )
 
     companion object {
@@ -133,6 +155,16 @@ data class CachedCargoPackage(
             billing_rate = pkg.billing_rate,
             item_description = pkg.item_description,
             container_position = pkg.container_position,
+            payment_status = pkg.payment_status,
+            commission_employee_id = pkg.commission_employee_id,
+            location = pkg.location,
+            warehouse_location = pkg.warehouse_location,
+            assigned_to = pkg.assigned_to,
+            registered_by = pkg.registered_by,
+            arrived_at = pkg.arrived_at,
+            created_at = pkg.created_at,
+            updated_at = pkg.updated_at,
+            chargeable_weight = pkg.chargeable_weight,
             cached_at = System.currentTimeMillis()
         )
     }
@@ -167,15 +199,30 @@ interface CargoPackageDao {
         }
         val existing = getAllPackages().associateBy { it.id }
         val protectedStatuses = setOf("cleared", "collected", "released", "paid")
+        val protectedPayments = setOf("paid", "part_paid", "invoice")
 
         val merged = packages.map { newPkg ->
             val prev = existing[newPkg.id]
-            if (prev != null && prev.status.lowercase() in protectedStatuses && newPkg.status.lowercase() !in protectedStatuses) {
+            val prevProtected = prev != null && (
+                prev.status.lowercase() in protectedStatuses ||
+                    prev.payment_status?.lowercase() in protectedPayments ||
+                    !prev.collected_at.isNullOrBlank() ||
+                    !prev.cleared_at.isNullOrBlank()
+                )
+            val newProtected = newPkg.status.lowercase() in protectedStatuses ||
+                newPkg.payment_status?.lowercase() in protectedPayments ||
+                !newPkg.collected_at.isNullOrBlank() ||
+                !newPkg.cleared_at.isNullOrBlank()
+            if (prev != null && prevProtected && !newProtected) {
                 newPkg.copy(
                     status = prev.status,
+                    payment_status = prev.payment_status,
                     cost = prev.cost ?: newPkg.cost,
                     paid_at = prev.paid_at ?: newPkg.paid_at,
-                    cleared_at = prev.cleared_at ?: newPkg.cleared_at
+                    cleared_at = prev.cleared_at ?: newPkg.cleared_at,
+                    collected_at = prev.collected_at ?: newPkg.collected_at,
+                    payment_method = prev.payment_method ?: newPkg.payment_method,
+                    payment_ref = prev.payment_ref ?: newPkg.payment_ref
                 )
             } else if (prev != null && prev.status.lowercase() in protectedStatuses && prev.cost != null && prev.cost > 0) {
                 newPkg.copy(cost = prev.cost)
@@ -200,6 +247,28 @@ interface CargoPackageDao {
 
     @Query("UPDATE cached_cargo_packages SET status = :status, paid_at = :paidAt, cleared_at = :clearedAt, cost = :cost WHERE id = :id")
     suspend fun updateStatusPaymentAndCost(id: String, status: String, paidAt: String?, clearedAt: String?, cost: Double)
+
+    /**
+     * Payment/release lifecycle update used by the parity status transitions.
+     * Nullable fields are written as-is; callers pass the current values for
+     * anything that must not change.
+     */
+    @Query(
+        "UPDATE cached_cargo_packages SET status = :status, payment_status = :paymentStatus, " +
+            "paid_at = :paidAt, cleared_at = :clearedAt, collected_at = :collectedAt, " +
+            "payment_method = :paymentMethod, payment_ref = :paymentRef, cost = :cost WHERE id = :id"
+    )
+    suspend fun updateLifecycle(
+        id: String,
+        status: String,
+        paymentStatus: String?,
+        paidAt: String?,
+        clearedAt: String?,
+        collectedAt: String?,
+        paymentMethod: String?,
+        paymentRef: String?,
+        cost: Double?
+    )
 }
 
 @Entity(tableName = "inbound_watch_packages")
@@ -336,7 +405,7 @@ interface PaymentNotificationDao {
 
 @Database(
     entities = [CachedCargoPackage::class, InboundWatchPackage::class, CachedPaymentNotification::class],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {

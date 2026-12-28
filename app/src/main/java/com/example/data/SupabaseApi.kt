@@ -3,6 +3,7 @@ package com.example.data
 import com.example.domain.CargoPackage
 import com.example.domain.Commission
 import com.example.domain.PaymentNotification
+import com.example.domain.Announcement
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
 import okhttp3.RequestBody
@@ -162,4 +163,36 @@ interface SupabaseApi {
         @Path("fileName") fileName: String,
         @Body fileBody: RequestBody
     ): Response<ResponseBody>
+
+    // --- Staff permissions (public.staff_permissions) ---
+    // Response is parsed as raw maps so the jsonb permissions column can be
+    // converted with PermissionCatalog.fromStored (allow-list + legacy denial).
+
+    @GET("rest/v1/staff_permissions")
+    suspend fun getStaffPermissions(
+        @Query("employee_id") employeeIdFilter: String, // e.g. "eq.<id>"
+        @Query("select") select: String = "*"
+    ): Response<List<Map<String, @JvmSuppressWildcards Any?>>>
+
+    @POST("rest/v1/staff_permissions")
+    suspend fun upsertStaffPermissions(
+        @Query("on_conflict") onConflict: String = "employee_id",
+        @Header("Prefer") prefer: String = "resolution=merge-duplicates,return=representation",
+        @Body body: Map<String, @JvmSuppressWildcards Any?>
+    ): Response<List<Map<String, @JvmSuppressWildcards Any?>>>
+
+    // --- Announcements (public.broadcast_messages) ---
+
+    @GET("rest/v1/broadcast_messages")
+    suspend fun getBroadcastMessages(
+        @Query("select") select: String = "*",
+        @Query("order") order: String = "created_at.desc",
+        @Query("limit") limit: Int = 100
+    ): Response<List<Announcement>>
+
+    @POST("rest/v1/broadcast_messages")
+    suspend fun createBroadcastMessage(
+        @Header("Prefer") prefer: String = "return=representation",
+        @Body body: Map<String, @JvmSuppressWildcards Any?>
+    ): Response<List<Announcement>>
 }
